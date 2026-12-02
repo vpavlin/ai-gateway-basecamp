@@ -26,6 +26,7 @@ says what it does, what we measured, and what we'd like to do next with the Morp
 another, over the public logos.test Delivery network.
 
 **What that test was not:**
+
 - The chain was a **local test chain running Morpheus's contracts** with locally minted MOR, not Base or Base Sepolia.
 - Delivery ran with its rate limiting (RLN) **switched off**.
 - It was one provider with a small model, one real user, and our own machines.
