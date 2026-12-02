@@ -1,92 +1,92 @@
 # Morpheus × Logos: a private, peer-to-peer transport for decentralised inference
 
-*A proposal from the Logos Basecamp AI Gateway project, November 2026.*
+*A proposal from the Logos side. First version November 2026, updated 2 December 2026 with a working prototype.*
 
 ## In one paragraph
 
-Morpheus already has what a decentralised inference market needs: on-chain providers and bids, staked
-sessions, signed messages and encrypted answers. What it lacks is a **network layer that matches**. Today a
-consumer finds providers through a chain indexer, then connects straight to each provider's public `host:port`
-over plain TCP, which leaves three gaps:
+Morpheus already has what a decentralised inference market needs: on-chain providers and bids, staked sessions,
+signed messages and encrypted answers. What it lacks is a **network layer that matches**: a consumer connects straight
+to each provider's public `host:port` over plain TCP. **Logos Delivery** is a peer-to-peer messaging network. We built a
+prototype that carries Morpheus traffic over it, **with the Morpheus proxy-router unmodified**, and it works. This page
+says what it does, what we measured, and what we'd like to do next with the Morpheus team.
 
-- every provider it merely checks learns its IP;
-- only machines with a public IP can be providers;
-- confidentiality depends on per-provider capabilities.
+## What works today
 
-**Logos Delivery** is a peer-to-peer messaging network: encrypted, relay-based and censorship-resistant. **Logos
-Mix** adds sender anonymity on top. Together they can carry Morpheus's existing messages unchanged, and **Logos
-Basecamp**, the Logos desktop app platform, brings Morpheus to its users through the AI Gateway.
+- **The whole Morpheus connection runs over Logos Delivery**: ping, capabilities, session request, prompts and streamed
+  answers. A small bridge on each side carries the TCP bytes as sealed messages, so relays can't read them, whether or
+  not the provider supports prompt encryption.
+- **Consumer and provider don't connect to each other directly.** The provider needs no open port.
+- **It runs inside Logos Basecamp**, the Logos desktop app platform. The "Morpheus over Logos" app starts the official
+  proxy-router v7.20.0 as the consumer node, with a wallet created on the user's machine. Any OpenAI-compatible client
+  on that machine can use it.
+- **Providers are found by address.** A provider signs its bridge's key once with its on-chain key and announces it on
+  Delivery. Consumers check the signature, so nobody else can announce a key for that provider.
 
-## How Morpheus works today (from `Morpheus-Lumerin-Node`)
+**Tested on 1 December 2026:** a session opened and an answer streamed from a Basecamp on one machine to a provider on
+another, over the public logos.test Delivery network.
 
-| Step | Today | What it reveals |
+**What that test was not:**
+- The chain was a **local test chain running Morpheus's contracts** with locally minted MOR, not Base or Base Sepolia.
+- Delivery ran with its rate limiting (RLN) **switched off**.
+- It was one provider with a small model, one real user, and our own machines.
+
+## What we measured
+
+On the public logos.test network, with a fake model streaming up to 40 tokens/s per answer:
+
+| Streams at once | Provider messages per 10 min | On the wire |
 |---|---|---|
-| Discover providers | read the Base chain (registry, bids) via an RPC node or indexer | the indexer sees what you look for |
-| Compare providers | direct TCP to each `host:port`: ping, capabilities | every provider you check sees your IP |
-| Get a session approval | direct TCP `session.request` | the provider links your IP to your wallet |
-| Open the session | on-chain transaction, MOR staked | wallet ↔ provider, public |
-| Prompts and answers | direct TCP; signed messages, answers encrypted to the consumer, prompts encrypted when the provider supports it | the provider sees your IP; transport confidentiality varies per provider |
+| 1 | 566 | 57 KiB/s |
+| 2 | 1,028 | 103 KiB/s |
+| 4 | 1,564, with many retransmits | 164 KiB/s |
+| 8 | chats timed out | |
 
-**The good news:** Morpheus messages are self-contained. They are signed with on-chain keys, encrypted with
-ECIES, and identified by addresses, not by the socket. So they can travel over any transport with nothing lost.
+- **About 890 bytes of Morpheus data per streamed token.** Each token is signed and encrypted on its own. Our framing
+  then adds 1.9× on top, which is ours to fix.
+- **One fast stream at a time works well today; several don't yet.** We know about a batching bug and missing congestion
+  control in our bridge. We haven't isolated whether the network itself also limits us.
+- These are single runs with both bridges on one machine. Method and raw numbers:
+  [rln-measurements.md](https://github.com/vpavlin/morpheus-logos/blob/main/docs/rln-measurements.md).
 
-## Why Logos Delivery is the right transport
+## Why this fits Morpheus
 
-1. **It matches Morpheus's trust model.** Morpheus already authenticates and encrypts at the message level.
-   Delivery is built for exactly such messages: no server to trust, no TLS certificates, no fixed endpoints.
-2. **Live, gas-free provider discovery.** Providers announce models, prices, capacity, health and TEE
-   attestations on a Delivery topic, signed with their on-chain key. The chain stays the source of truth for
-   stakes and sessions; Delivery carries what changes by the minute, without a transaction per update.
-3. **Private comparison shopping.** Consumers find providers by *listening*, which reveals nothing. Pings,
-   capability checks and approval quotes go over Delivery, so a provider learns who you are only when you choose
-   it. Check ten providers, and the nine you skip learn nothing.
-4. **Confidential by construction.** Over Delivery every request is sealed to the provider's key. Prompt
-   encryption becomes the default for every provider, never a per-provider option.
-5. **Providers without a public IP.** When answers stream over Delivery (or over dedicated relays), a provider
-   needs no open port. **Home GPUs and machines behind NAT can join the market:** more supply, more
-   decentralisation.
-6. **Censorship resistance.** There's no public list of provider IPs to block or attack.
-7. **A path to real anonymity.** Logos Mix hides *who is asking* from the network itself. Combined with
-   payments the consumer's wallet doesn't make directly (pooled or delegated sessions paid with blind tokens),
-   it can break the on-chain link between a user and the provider they use. Morpheus's existing delegation is
-   a starting point.
+| Today | Over Logos Delivery |
+|---|---|
+| Every provider a consumer checks sees its IP address | The consumer never connects to the provider |
+| A provider needs a publicly reachable `host:port` | No open port; home GPUs and machines behind NAT can serve |
+| Prompt encryption depends on the provider's capabilities | Everything is sealed to the provider's bridge |
+| A provider's address is public in the registry | It can stay private |
 
-## What Logos brings to Morpheus
+One more thing we noticed: at start, the provider node sends its registered endpoint to portchecker.io to test whether
+the port is open, so a third party learns it. With this transport that check isn't needed.
 
-- **A transport and anonymity layer** (Delivery, then Mix) that Morpheus doesn't have to build or run.
-- **Users:** Logos Basecamp's AI Gateway lists Morpheus next to local models and other private providers.
-  - Any Basecamp app (documents, forms, voice assistant) can use it through one consented interface.
-  - Each request is labelled with its privacy tier, and the user's own privacy floor is enforced.
-- **Supply:** NAT-ed and home providers, once answers stream peer-to-peer.
-- **A credible privacy story:** "private AI" end to end, from the client app through transport to payment.
+**What it doesn't hide:** the session on chain still links a wallet to a provider, and the Delivery peers a node
+connects to see its IP address. Hiding the sender from the network is what **Logos Mix** is for. We haven't tested it
+with Morpheus.
 
-## What Morpheus brings to Logos
+## Asks
 
-- A real, paying, non-chat workload on Delivery and Mix, which shapes their design (message sizes, streaming,
-  rate limits).
-- A decentralised inference market for every Basecamp user, without central API keys.
+1. **Test MOR on Base Sepolia**, to move from our local chain to the real testnet. From the live contract values
+   (provider stake 0.2 MOR, model stake 0.1 MOR, no minimum bid price), 50-100 MOR would cover a demo with testers.
+2. **An endpoint convention for peer-to-peer providers** in the registry, for example `logos://…`. Today the registered
+   endpoint has to be the consumer's local bridge address.
+3. **Batching streamed tokens before signing and encrypting them**, for example every 250 ms. It would cut the bytes per
+   answer substantially on any transport.
+4. **A conversation** about what you'd want from this, and what would have to be true for you to adopt it.
 
-## Roadmap
+## Next steps on our side
 
-1. **A bridge, no Morpheus changes.**
-   - A small sidecar next to a provider node listens on the provider's Delivery topic, derived from its
-     address, and passes the exact Morpheus messages to the local node. It can't read them; they stay signed
-     and encrypted.
-   - The consumer side runs inside Basecamp.
-   - Proven first on the Base Sepolia testnet with our own provider.
-2. **The control plane on Delivery:** discovery announcements, ping, capabilities and session approvals.
-   Answers still stream directly from public-IP providers.
-3. **The data plane on Delivery or dedicated relays:** NAT-ed providers can serve, and consumers' IPs stay
-   hidden from providers.
-4. **Mix plus payment unlinkability:** anonymity for consumers.
+1. Fix the bridge: batch packing, binary framing, compression and congestion control, then measure again.
+2. Move to Base Sepolia with a provider on real hardware, once test MOR arrives.
+3. Open it to outside testers through the public Basecamp catalog.
+4. Later: Logos Mix for sender anonymity, and payments that don't link a user to a provider.
 
-**Small asks of Morpheus along the way:**
-- an endpoint convention in the provider registry for peer-to-peer providers (for example `logos://…`), so
-  consumer nodes can reach them natively;
-- prompt encryption as the default for every provider;
-- a test-MOR drip on Base Sepolia, so the prototype runs without mainnet tokens.
+## Links
+
+- Code, design and decisions: <https://github.com/vpavlin/morpheus-logos>
+- Measurements: <https://github.com/vpavlin/morpheus-logos/blob/main/docs/rln-measurements.md>
+- Background research: <https://github.com/vpavlin/ai-gateway-basecamp/blob/main/docs/research-morpheus-p2p.md>
 
 ## Contact
 
-Václav Pavlín, Logos. The prototype code is open source: `github.com/vpavlin/ai-gateway-basecamp`. The detailed
-technical research is in `docs/research-morpheus-p2p.md` there.
+Václav Pavlín, Logos.
