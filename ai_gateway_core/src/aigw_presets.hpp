@@ -59,6 +59,14 @@ inline const char* kPresets = R"json([
     "steps": ["Sign in at cloud.near.ai.", "Buy credits, or stake NEAR for inference credits.", "Create an API key in the dashboard.", "Paste it here and press Test."]
   },
   {
+    "id": "private-ai", "experimental": true, "name": "Private AI (Logos prototype)", "kind": "private",
+    "baseUrl": "http://127.0.0.1:8791/v1", "needsKey": false, "privacy": "tee-e2ee", "capabilities": { "jsonSchema": false, "tools": false },
+    "privacyNote": "Encrypted on this computer to an attested enclave; sent over Tor and paid with anonymous e-cash, so nobody on the way can read it or tell who asked",
+    "blurb": "A prototype by Logos. A connector on this computer checks the provider's enclave (Phala), encrypts your request to it, and sends it over Tor to a node that pays the provider. You pay the node with e-cash from a Logos allowance, so neither the node nor the provider learns who you are. No tools or structured output: their definitions would travel unencrypted.",
+    "links": {},
+    "steps": ["Start the Private AI connector on this computer (it listens on 127.0.0.1:8791).", "Claim your allowance in the connector.", "Press Test: the models the node offers appear here."]
+  },
+  {
     "id": "nilai", "experimental": true, "name": "Nillion nilAI", "kind": "private",
     "baseUrl": "https://api.nilai.nillion.network/v1", "needsKey": true, "privacy": "tee",
     "blurb": "Models run in a TEE with NVIDIA confidential computing; every answer is signed. Few models.",
