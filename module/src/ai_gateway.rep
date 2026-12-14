@@ -1,0 +1,10 @@
+// The AI Gateway view's only way into Logos: its backend (ai_gateway_backend), which forwards
+// each call to ai_gateway_core and relays the core's events.
+class AiGateway
+{
+    // Calls an ai_gateway_core method; the answer comes back as reply(id, result).
+    SLOT(void call(QString id, QString method, QString argsJson))
+    SIGNAL(reply(QString id, QString result))
+    // An ai_gateway_core event: jobUpdate or modelsChanged (data is its JSON).
+    SIGNAL(moduleEvent(QString name, QString data))
+}

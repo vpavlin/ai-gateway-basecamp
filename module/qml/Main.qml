@@ -84,14 +84,49 @@ Item {
         if (s.charAt(0) !== "{" && s.charAt(0) !== "[") return null
         try { return JSON.parse(s) } catch (e) { return null }
     }
+    // Every call goes through this app's backend (ai_gateway_backend), which forwards it to
+    // ai_gateway_core: the view itself has no access to Logos core.
+    readonly property var backend: (typeof logos !== "undefined" && logos && typeof logos.module === "function") ? logos.module("ai_gateway") : null
+    property int callSeq: 0
+    property var waiting: ({})          // call id -> callback taking the raw answer
     function call(m, a, cb) {
         var done = function (r) { if (cb) { try { cb(r === undefined || r === null ? "" : String(r)) } catch (e) { console.warn("aigw callback", m, e) } } }
-        if (typeof logos === "undefined" || !logos) { Qt.callLater(function () { done("") }); return }
-        if (typeof logos.callModuleAsync === "function") {
-            try { logos.callModuleAsync("ai_gateway_core", m, a || [], done, 20000) } catch (e) { Qt.callLater(function () { done("") }) }
-            return
+        if (!backend) { Qt.callLater(function () { done("") }); return }
+        var id = String(++callSeq)
+        waiting[id] = { done: done, at: Date.now() }
+        try { backend.call(id, m, JSON.stringify(a || [])) } catch (e) { delete waiting[id]; Qt.callLater(function () { done("") }) }
+    }
+    function answered(id, result) {
+        var w = waiting[id]
+        if (!w) return
+        delete waiting[id]
+        w.done(result)
+    }
+    // A call the backend never answered (it was restarting, say) fails after 25 s.
+    function expireCalls() {
+        var now = Date.now()
+        for (var id in waiting) if (now - waiting[id].at > 25000) answered(id, "")
+    }
+    Timer { interval: 5000; repeat: true; running: true; onTriggered: root.expireCalls() }
+    Connections {
+        target: root.backend
+        ignoreUnknownSignals: true
+        function onReply(id, result) { root.answered(id, result) }
+        function onModuleEvent(name, data) {
+            var d = null
+            try { d = JSON.parse(data) } catch (e) {}
+            root.coreEvent(name, d)
         }
-        Qt.callLater(function () { try { done(logos.callModule("ai_gateway_core", m, a || [])) } catch (e) { done("") } })
+    }
+    // A jobUpdate / modelsChanged event from ai_gateway_core (through the backend).
+    function coreEvent(event, data) {
+        if (event === "jobUpdate") {
+            // {arg0: watchId, arg1: {id, state}} (logosctl 0.3.1); an array or named fields too
+            var args = Array.isArray(data) ? data : null
+            var w = args ? args[0] : (data && (data.arg0 || data.watchId || data.jobId))
+            if (w && w === root.chatWatch) root.pollJob(root.chatJob)
+            if (w && w === root.intentWatch) root.pollJob(root.intentJob)
+        } else if (event === "modelsChanged") root.refresh()
     }
     function toast(t) { toastMsg = t; toastTimer.restart() }
     function refresh() {
@@ -316,14 +351,7 @@ Item {
         target: (typeof logos !== "undefined") ? logos : null
         ignoreUnknownSignals: true
         function onModuleEventReceived(module, event, data) {
-            if (module !== "ai_gateway_core") return
-            if (event === "jobUpdate") {
-                // {arg0: watchId, arg1: {id, state}} (logosctl 0.3.1); an array or named fields too
-                var args = Array.isArray(data) ? data : null
-                var w = args ? args[0] : (data && (data.arg0 || data.watchId || data.jobId))
-                if (w && w === root.chatWatch) root.pollJob(root.chatJob)
-                if (w && w === root.intentWatch) root.pollJob(root.intentJob)
-            } else if (event === "modelsChanged") root.refresh()
+            if (module === "ai_gateway_core") root.coreEvent(event, data)
         }
         function onIntentRequested(requestId, intent, params, requesterName) {
             if (intent !== "ai.ask" && intent !== "ai.chat" && intent !== "ai.session") return
