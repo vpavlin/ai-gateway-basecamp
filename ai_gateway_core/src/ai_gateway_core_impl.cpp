@@ -11,6 +11,7 @@
 
 #include <QCoreApplication>
 #include <QMetaObject>
+#include <QHostAddress>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -35,7 +36,7 @@
 using json = nlohmann::json;
 
 namespace {
-const char* kVersion = "0.1.12";
+const char* kVersion = "0.1.13";
 
 long long nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -117,7 +118,11 @@ json cleanUsage(const json& u) {
 bool isLoopbackUrl(const std::string& url) {
     const QUrl u(QString::fromStdString(url));
     const std::string h = lowerStr(u.host().toStdString());
-    return h == "localhost" || h == "::1" || h == "[::1]" || startsWith(h, "127.");
+    // a name is never this computer except exactly "localhost": 127.evil.example is somebody's DNS (PA-1)
+    if (h == "localhost") return true;
+    QHostAddress a;
+    if (!a.setAddress(QString::fromStdString(h))) return false;
+    return a.isLoopback();
 }
 // scheme://host:port, lowercased: an API key is bound to the origin it was saved for (AIGW-1)
 std::string originOf(const std::string& url) {
@@ -165,6 +170,8 @@ constexpr int kModuleProbeMs = 30000;
 // Connector modules this build knows (each an optional dependency with a contract): installed ones
 // appear as connectors; their answers arrive as whole messages.
 const char* const kConnectorModules[] = {"private_ai_core"};
+// a connector module is third-party code: a field of the wrong type is false, never an exception (PA-9)
+bool jtrue(const nlohmann::json& o, const char* k) { return o.is_object() && o.contains(k) && o[k].is_boolean() && o[k].get<bool>(); }
 }  // namespace
 
 struct AiGatewayCoreImpl::Job {
@@ -449,7 +456,7 @@ json AiGatewayCoreImpl::modelsJson() {
     }
     // a connector module's models only once it is ready to answer (set up, paid for)
     for (auto it = m_moduleConnectors.begin(); it != m_moduleConnectors.end(); ++it) {
-        if (!it.value().value("ready", false)) continue;
+        if (!jtrue(it.value(), "ready")) continue;
         auto mit = m_models.find(it.key());
         if (mit != m_models.end()) for (const auto& m : mit->second) out.push_back(m);
     }
@@ -1138,7 +1145,11 @@ void AiGatewayCoreImpl::moduleCall(const std::string& name, const std::string& m
         json v;
         try { v = json::parse(r); } catch (...) { v = json(); }
         if (!v.is_object()) v = json({{"ok", false}, {"error", r.empty() ? "the module isn't running" : "the module's answer wasn't JSON"}});
-        cb(v);
+        // whatever a connector module answers must not take the gateway down (PA-9)
+        try { cb(v); } catch (const std::exception& e) {
+            fprintf(stderr, "[aigw] a connector module's answer was malformed: %s\n", e.what());
+            try { cb(json({{"ok", false}, {"error", "the module's answer was malformed"}})); } catch (...) {}
+        }
     };
     try {
         if (name == "private_ai_core") {
@@ -1172,7 +1183,7 @@ void AiGatewayCoreImpl::probeModule(const std::string& name, const std::string& 
         finishJob(it->second, err.empty() ? "done" : "error", err);
     };
     moduleCall(name, "describe", "", [this, name, finishTest](const json& d) {
-        if (!d.value("ok", false)) {
+        if (!jtrue(d, "ok")) {
             bool had = false;
             {
                 std::lock_guard<std::recursive_mutex> lk(m_mtx);
@@ -1190,7 +1201,7 @@ void AiGatewayCoreImpl::probeModule(const std::string& name, const std::string& 
         if (tierRank(tier) < 0) tier = "standard";
         if (tier == "local") tier = "tee-e2ee";
         json entry = {{"id", name}, {"preset", "module"}, {"module", name}, {"name", jstr(d, "name", name)}, {"privacy", tier},
-                      {"ready", d.value("ready", false)}, {"enabled", true}, {"baseUrl", ""}};
+                      {"ready", jtrue(d, "ready")}, {"enabled", true}, {"baseUrl", ""}};
         for (const char* k : {"setup", "note", "stats", "enclave"}) if (d.contains(k)) entry[k] = d[k];
         {
             std::lock_guard<std::recursive_mutex> lk(m_mtx);
@@ -1202,7 +1213,7 @@ void AiGatewayCoreImpl::probeModule(const std::string& name, const std::string& 
                 std::lock_guard<std::recursive_mutex> lk(m_mtx);
                 m_probing[name] = false;
                 if (!m_moduleConnectors.contains(name)) return;
-                if (r.value("ok", false) && r.contains("models") && r["models"].is_array()) {
+                if (jtrue(r, "ok") && r.contains("models") && r["models"].is_array()) {
                     json list = json::array();
                     for (const auto& m : r["models"]) {
                         const std::string mid = jstr(m, "id");
@@ -1224,7 +1235,7 @@ void AiGatewayCoreImpl::probeModule(const std::string& name, const std::string& 
                     err = jstr(r, "error", "no model list");
                     m_modelErrors[name] = err;
                 }
-                if (err.empty() && !entry.value("ready", false)) {
+                if (err.empty() && !jtrue(entry, "ready")) {
                     const json& su = entry.contains("setup") ? entry["setup"] : json();
                     m_modelErrors[name] = "not set up yet" + (su.is_array() && !su.empty() ? ": " + jstr(su[0], "label") : std::string());
                 }
@@ -1238,7 +1249,7 @@ void AiGatewayCoreImpl::runModuleChat(std::shared_ptr<Job> j, json body) {
     body.erase("stream_options");
     body["stream"] = false;
     moduleCall(j->connector, "chat", body.dump(), [this, j](const json& r) {
-        if (!r.value("ok", false)) { finishJob(j, "error", jstr(r, "error", "the connector refused")); return; }
+        if (!jtrue(r, "ok")) { finishJob(j, "error", jstr(r, "error", "the connector refused")); return; }
         {
             std::lock_guard<std::recursive_mutex> lk(m_mtx);
             j->moduleJob = jstr(r, "job");
@@ -1258,7 +1269,7 @@ void AiGatewayCoreImpl::pollModuleJob(std::shared_ptr<Job> j) {
         }
         moduleCall(j->connector, "job", mj, [this, j](const json& r) {
             const std::string st = jstr(r, "state");
-            if (!r.value("ok", false)) { finishJob(j, "error", jstr(r, "error", "the connector lost the request")); return; }
+            if (!jtrue(r, "ok")) { finishJob(j, "error", jstr(r, "error", "the connector lost the request")); return; }
             if (st == "running") { pollModuleJob(j); return; }
             if (st == "cancelled") { finishJob(j, "cancelled", ""); return; }
             if (st != "done") { finishJob(j, "error", jstr(r, "error", "the connector failed")); return; }

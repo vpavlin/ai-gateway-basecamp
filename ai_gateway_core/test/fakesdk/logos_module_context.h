@@ -12,7 +12,7 @@
 // calls answering JSON strings on the event loop. Not installed = an empty answer.
 struct FakePrivateAi {
     using StrCb = std::function<void(std::string)>;
-    bool installed = false, ready = false, fail = false;
+    bool installed = false, ready = false, fail = false, badTypes = false;
     int jobPolls = 2;                 // job() says running this many times first
     std::string lastRequest, cancelled;
     std::map<std::string, int> polls;
@@ -20,6 +20,7 @@ struct FakePrivateAi {
     std::string off() const { return ""; }
     void describeAsync(StrCb cb) {
         if (!installed) return later(cb, off());
+        if (badTypes) return later(cb, R"({"ok":"yes","ready":"yes","name":7,"setup":"x"})");
         nlohmann::json d = {{"ok", true}, {"protocol", "ai-connector/1"}, {"name", "Private AI (test)"}, {"privacy", "local"}, {"ready", ready},
                             {"setup", ready ? nlohmann::json::array() : nlohmann::json::array({{{"label", "Allow it to pay"}, {"help", "Open the wallet"}}})},
                             {"stats", {{"spent", 3}}}};

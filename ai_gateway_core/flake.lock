@@ -33,7 +33,7 @@
         ]
       },
       "locked": {
-        "narHash": "sha256-dDoOQ7w6PdMApzV/sQQN17wLOaS5yYJ6lTMFiK52HEU=",
+        "narHash": "sha256-eHSC9+qHQLe95vNtCdUBuSCqtq7Ee06Uu+Or6ct4zVA=",
         "path": "/home/vpavlin/logos-cashu-wallet/cashu_wallet_module",
         "type": "path"
       },
@@ -2166,7 +2166,7 @@
         "tor_module": "tor_module"
       },
       "locked": {
-        "narHash": "sha256-ubXjGwMDgf3ZHlGvE6nnz9gu91VEhD+9XA2xw60tpNc=",
+        "narHash": "sha256-LWP8c4xWyjVINIdDaK5NdKMWJ9uGozQOSqNHKiOyScw=",
         "path": "/home/vpavlin/private-ai-proto/basecamp/private_ai_core",
         "type": "path"
       },

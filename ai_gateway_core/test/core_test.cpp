@@ -294,6 +294,19 @@ int main(int argc, char** argv) {
     }
     CHECK(J(core.removeConnector("venice")).value("ok", false) && J(core.models()).size() == 4, "removing a connector drops its models");
 
+    std::printf("loopback (PA-1):\n");
+    for (const char* u : {"http://127.evil.example/v1", "http://127.0.0.1.nip.io/v1", "http://localhost.evil.example/v1"}) {
+        json sv = J(core.saveConnector(std::string(R"({"preset":"custom","name":"probe","privacy":"local","baseUrl":")") + u + "\"}"));
+        json pc; for (auto& c : J(core.connectors())) if (c.value("id", "") == sv.value("id", "")) pc = c;
+        CHECK(!pc.is_null() && pc.value("privacy", "") == "standard" && pc.value("remote", false) == true, std::string("a DNS name is not this computer: ") + u + " -> " + pc.value("privacy", std::string()));
+        core.removeConnector(sv.value("id", ""));
+    }
+    {
+        json sv = J(core.saveConnector(R"({"preset":"custom","name":"probe","privacy":"local","baseUrl":"http://127.0.0.2:1/v1"})"));
+        json pc; for (auto& c : J(core.connectors())) if (c.value("id", "") == sv.value("id", "")) pc = c;
+        CHECK(!pc.is_null() && pc.value("privacy", "") == "local" && pc.value("remote", true) == false, "127.0.0.2 (numeric) is still this computer");
+        core.removeConnector(sv.value("id", ""));
+    }
     std::printf("connector modules (ai-connector/1):\n");
     {
         auto& pa = core.modules().private_ai_core;
@@ -332,6 +345,11 @@ int main(int argc, char** argv) {
         pump(300);
         core.cancel(c4.value("jobId", ""));
         CHECK(waitUntil([&] { return J(core.job(c4.value("jobId", ""))).value("state", "") == "cancelled" && pa.cancelled == "pj1"; }, 3000), "cancel reaches the module");
+        pa.badTypes = true;
+        core.refreshModels();
+        pump(500);
+        CHECK(J(core.about()).value("name", "") == "ai_gateway_core", "PA-9: a module answering wrong types doesn't take the gateway down");
+        pa.badTypes = false;
         pa.installed = false;
         core.refreshModels();
         CHECK(waitUntil([&] { return modConn().is_null() && J(core.models()).size() == before; }, 3000), "uninstalled: the connector and its models go");
