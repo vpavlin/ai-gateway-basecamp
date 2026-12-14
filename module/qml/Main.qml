@@ -461,10 +461,28 @@ Item {
                                     ExperimentalBadge { visible: !!(root.presetById(modelData.preset) || {}).experimental }
                                     Item { Layout.fillWidth: true }
                                     Btn { text: "Test"; onClicked: root.call("testConnector", [modelData.id], function () { root.toast("Testing " + modelData.name + "…") }) }
-                                    Btn { text: "Edit"; onClicked: { root.editId = modelData.id; root.editPreset = root.presetById(modelData.preset) } }
-                                    Btn { danger: true; text: "Remove"; onClicked: root.call("removeConnector", [modelData.id], function () { root.refresh() }) }
+                                    Btn { visible: modelData.preset !== "module"; text: "Edit"; onClicked: { root.editId = modelData.id; root.editPreset = root.presetById(modelData.preset) } }
+                                    Btn { visible: modelData.preset !== "module"; danger: true; text: "Remove"; onClicked: root.call("removeConnector", [modelData.id], function () { root.refresh() }) }
                                 }
-                                Text { textFormat: Text.PlainText; color: root.cSec; font.pixelSize: 12; text: modelData.baseUrl + (modelData.hasKey ? "  ·  key " + modelData.apiKey : "") }
+                                Text { textFormat: Text.PlainText; visible: modelData.preset !== "module"; color: root.cSec; font.pixelSize: 12; text: modelData.baseUrl + (modelData.hasKey ? "  ·  key " + modelData.apiKey : "") }
+                                // a connector module (e.g. Private AI): set up in its own module and the wallet
+                                Text { textFormat: Text.PlainText; visible: modelData.preset === "module" && !!modelData.note; color: root.cSec; font.pixelSize: 12; wrapMode: Text.Wrap; Layout.fillWidth: true
+                                       text: "Module " + (modelData.module || "") + ". " + (modelData.note || "") }
+                                Repeater {
+                                    model: modelData.preset === "module" ? (modelData.setup || []) : []
+                                    delegate: ColumnLayout {
+                                        Layout.fillWidth: true; spacing: 2
+                                        Text { textFormat: Text.PlainText; text: "To do: " + (modelData.label || ""); color: root.cText; font.pixelSize: 12; font.bold: true }
+                                        Text { textFormat: Text.PlainText; visible: !!modelData.help; text: modelData.help || ""; color: root.cSec; font.pixelSize: 12; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                                        RowLayout {
+                                            visible: !!modelData.value; Layout.fillWidth: true
+                                            TextEdit { id: setupVal; readOnly: true; selectByMouse: true; text: modelData.value || ""; color: root.cText; font.family: "monospace"; font.pixelSize: 11; wrapMode: TextEdit.WrapAnywhere; Layout.fillWidth: true }
+                                            Btn { text: "Copy"; onClicked: { setupVal.selectAll(); setupVal.copy(); setupVal.deselect(); root.toast("Copied") } }
+                                        }
+                                    }
+                                }
+                                Text { textFormat: Text.PlainText; visible: modelData.preset === "module" && !!modelData.stats && (modelData.stats.requests || 0) > 0; color: root.cSec; font.pixelSize: 12
+                                       text: { var st = modelData.stats || {}; return (st.requests || 0) + " answers, " + (st.spent || 0) + " " + (st.unit || "") + " spent" + (st.left !== undefined && st.left !== null ? ", " + st.left + " left this week" : "") + ((st.overcharged || 0) > 0 ? ", OVERCHARGED " + st.overcharged : "") } }
                                 Text { textFormat: Text.PlainText; color: modelData.error ? root.cBad : root.cGood; font.pixelSize: 12
                                        text: modelData.error ? modelData.error : (modelData.models + " models available") }
                                 Text { textFormat: Text.PlainText; visible: !!modelData.balance; color: root.cSec; font.pixelSize: 12

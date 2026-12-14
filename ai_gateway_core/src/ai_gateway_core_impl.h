@@ -108,6 +108,13 @@ private:
     void applyServer();
     std::string newId(const char* prefix);
     void expireSessions();
+    // connector modules (ai-connector/1): optional dependencies probed at start and every 30 s
+    void probeModules();
+    void probeModule(const std::string& name, const std::string& jobId);
+    void moduleCall(const std::string& name, const std::string& method, const std::string& arg, std::function<void(const json&)> cb);
+    void runModuleChat(std::shared_ptr<Job> j, json body);
+    void pollModuleJob(std::shared_ptr<Job> j);
+    bool isModuleConnector(const std::string& id) const;
 
     std::recursive_mutex m_mtx;
     std::string m_dataDir;
@@ -119,6 +126,8 @@ private:
     std::map<std::string, std::string> m_modelErrors;
     std::map<std::string, std::shared_ptr<Job>> m_jobs;
     std::map<std::string, std::shared_ptr<Session>> m_sessions;
+    json m_moduleConnectors = json::object();
+    std::map<std::string, bool> m_probing;
     QObject* m_anchor = nullptr;            // lives on the module's thread: network work is posted to it
     QNetworkAccessManager* m_net = nullptr;
     aigw::LocalServer* m_server = nullptr;

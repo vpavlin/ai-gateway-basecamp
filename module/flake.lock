@@ -2,7 +2,8 @@
   "nodes": {
     "ai_gateway_core": {
       "inputs": {
-        "logos-module-builder": "logos-module-builder"
+        "logos-module-builder": "logos-module-builder",
+        "private_ai_core": "private_ai_core"
       },
       "locked": {
         "path": "../ai_gateway_core",
@@ -13,6 +14,52 @@
         "type": "path"
       },
       "parent": []
+    },
+    "attested_inference_module": {
+      "inputs": {
+        "logos-module-builder": [
+          "ai_gateway_core",
+          "private_ai_core",
+          "logos-module-builder"
+        ],
+        "tor_module": [
+          "ai_gateway_core",
+          "private_ai_core",
+          "tor_module"
+        ]
+      },
+      "locked": {
+        "narHash": "sha256-aV2PPu7JvydH3YwE7g3QGovPPOaCt9sSszj/nWh02Jk=",
+        "path": "/home/vpavlin/private-ai-proto/basecamp/attested_inference_module",
+        "type": "path"
+      },
+      "original": {
+        "path": "/home/vpavlin/private-ai-proto/basecamp/attested_inference_module",
+        "type": "path"
+      }
+    },
+    "cashu_wallet_module": {
+      "inputs": {
+        "logos-module-builder": [
+          "ai_gateway_core",
+          "private_ai_core",
+          "logos-module-builder"
+        ],
+        "tor_module": [
+          "ai_gateway_core",
+          "private_ai_core",
+          "tor_module"
+        ]
+      },
+      "locked": {
+        "narHash": "sha256-dDoOQ7w6PdMApzV/sQQN17wLOaS5yYJ6lTMFiK52HEU=",
+        "path": "/home/vpavlin/logos-cashu-wallet/cashu_wallet_module",
+        "type": "path"
+      },
+      "original": {
+        "path": "/home/vpavlin/logos-cashu-wallet/cashu_wallet_module",
+        "type": "path"
+      }
     },
     "logos-cpp-sdk": {
       "inputs": {
@@ -4319,6 +4366,26 @@
         "type": "github"
       }
     },
+    "private_ai_core": {
+      "inputs": {
+        "attested_inference_module": "attested_inference_module",
+        "cashu_wallet_module": "cashu_wallet_module",
+        "logos-module-builder": [
+          "ai_gateway_core",
+          "logos-module-builder"
+        ],
+        "tor_module": "tor_module"
+      },
+      "locked": {
+        "narHash": "sha256-ubXjGwMDgf3ZHlGvE6nnz9gu91VEhD+9XA2xw60tpNc=",
+        "path": "/home/vpavlin/private-ai-proto/basecamp/private_ai_core",
+        "type": "path"
+      },
+      "original": {
+        "path": "/home/vpavlin/private-ai-proto/basecamp/private_ai_core",
+        "type": "path"
+      }
+    },
     "root": {
       "inputs": {
         "ai_gateway_core": "ai_gateway_core",
@@ -4365,6 +4432,29 @@
       "original": {
         "owner": "oxalica",
         "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "tor_module": {
+      "inputs": {
+        "logos-module-builder": [
+          "ai_gateway_core",
+          "private_ai_core",
+          "logos-module-builder"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796847764,
+        "narHash": "sha256-2f0TE7hETR1xEbg9bjmpudDqFdbpcBg6OsDDxNSqJ70=",
+        "owner": "logos-co",
+        "repo": "logos-tor-module",
+        "rev": "9f12105ee9449cc0b57523c4c92ad8c2f7fc99dd",
+        "type": "github"
+      },
+      "original": {
+        "owner": "logos-co",
+        "repo": "logos-tor-module",
+        "rev": "9f12105ee9449cc0b57523c4c92ad8c2f7fc99dd",
         "type": "github"
       }
     }

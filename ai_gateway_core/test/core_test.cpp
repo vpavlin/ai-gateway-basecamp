@@ -294,6 +294,49 @@ int main(int argc, char** argv) {
     }
     CHECK(J(core.removeConnector("venice")).value("ok", false) && J(core.models()).size() == 4, "removing a connector drops its models");
 
+    std::printf("connector modules (ai-connector/1):\n");
+    {
+        auto& pa = core.modules().private_ai_core;
+        const size_t before = J(core.models()).size();
+        pa.installed = true;
+        core.refreshModels();
+        auto modConn = [&] { for (auto& c : J(core.connectors())) if (c.value("id", "") == "private_ai_core") return c; return json(); };
+        CHECK(waitUntil([&] { return !modConn().is_null(); }, 3000), "an installed connector module shows as a connector");
+        CHECK(waitUntil([&] { return modConn().value("error", "") != ""; }, 3000), "its model list is read");
+        json mc = modConn();
+        CHECK(mc.value("privacy", "") == "tee-e2ee" && mc.value("preset", "") == "module", "a module can't claim 'on this device' (capped at tee-e2ee)");
+        CHECK(J(core.models()).size() == before && mc.value("error", "").find("not set up") == 0, "not ready: its models are not offered, the setup step is shown: " + mc.value("error", std::string()));
+        CHECK(!J(core.saveConnector(R"({"id":"private_ai_core","preset":"custom","baseUrl":"http://x"})")).value("ok", true) && !J(core.removeConnector("private_ai_core")).value("ok", true), "a module connector can't be edited or removed here");
+        pa.ready = true;
+        core.refreshModels();
+        CHECK(waitUntil([&] { return J(core.models()).size() == before + 1; }, 3000), "ready: its models join");
+        json pm = json::object(); for (auto& m : J(core.models())) if (m.value("connector", "") == "private_ai_core") pm = m;
+        CHECK(pm.value("id", "") == "private_ai_core/qwen/x" && pm.value("privacy", "") == "tee-e2ee" && pm.value("tools", true) == false, "module model listed with its privacy and no tools");
+        json c2 = J(core.chat("tester", R"({"model":"private_ai_core/qwen/x","stream":true,"messages":[{"role":"user","content":"secret question"}]})"));
+        CHECK(c2.value("ok", false) && c2.value("privacy", "") == "tee-e2ee", "chat routed to the module");
+        const std::string mj = c2.value("jobId", "");
+        CHECK(waitUntil([&] { return J(core.job(mj)).value("state", "") != "running"; }, 5000), "the module job finishes");
+        json mr = J(core.job(mj));
+        CHECK(mr.value("state", "") == "done" && mr.value("text", "") == "sealed: secret question", "the module's answer is the job's text: " + mr.value("text", std::string()) + mr.value("error", std::string()));
+        CHECK(mr.contains("usage") && mr["usage"].value("completion_tokens", 0) == 4 && mr["result"].value("cost", 0) == 2, "usage and what it paid come through");
+        const json sent = J(pa.lastRequest);
+        CHECK(sent.value("stream", true) == false && !sent.contains("stream_options") && sent.value("model", "") == "qwen/x", "the module gets a whole-answer request with its own model name");
+        CHECK(J(core.jobDelta(mj, "0")).value("delta", "") == "sealed: secret question", "jobDelta works on a module answer");
+        CHECK(!J(core.chat("tester", R"({"model":"private_ai_core/qwen/x","tools":[{"type":"function","function":{"name":"f"}}],"messages":[{"role":"user","content":"x"}]})")).value("ok", true), "tools are refused before reaching the module");
+        pa.fail = true; pa.jobPolls = 0; pa.polls.clear();
+        json c3 = J(core.chat("tester", R"({"model":"private_ai_core/qwen/x","messages":[{"role":"user","content":"x"}]})"));
+        const std::string fj = c3.value("jobId", "");
+        CHECK(waitUntil([&] { return J(core.job(fj)).value("state", "") == "error"; }, 5000) && J(core.job(fj)).value("error", "") == "the enclave check failed", "a module failure is the job's error");
+        pa.fail = false; pa.jobPolls = 50; pa.polls.clear();
+        json c4 = J(core.chat("tester", R"({"model":"private_ai_core/qwen/x","messages":[{"role":"user","content":"y"}]})"));
+        pump(300);
+        core.cancel(c4.value("jobId", ""));
+        CHECK(waitUntil([&] { return J(core.job(c4.value("jobId", ""))).value("state", "") == "cancelled" && pa.cancelled == "pj1"; }, 3000), "cancel reaches the module");
+        pa.installed = false;
+        core.refreshModels();
+        CHECK(waitUntil([&] { return modConn().is_null() && J(core.models()).size() == before; }, 3000), "uninstalled: the connector and its models go");
+    }
+
     fake.kill(); fake.waitForFinished();
     std::printf("\n%d/%d checks passed\n", checks - failures, checks);
     std::printf(failures ? "TESTS FAILED\n" : "ALL GREEN\n");

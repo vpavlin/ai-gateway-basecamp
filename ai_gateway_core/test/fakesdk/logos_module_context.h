@@ -1,14 +1,59 @@
 #pragma once
 // FAKE logos SDK (test-only): just enough of the universal-module surface for ai_gateway_core to
 // compile and run outside nix/Basecamp. The real header comes from logos-module-builder.
+#include <functional>
+#include <map>
 #include <string>
+#include <nlohmann/json.hpp>
+#include <QTimer>
 #define logos_events public
+
+// private_ai_core as AI Gateway sees it (an ai-connector/1 module, an optional dependency): async
+// calls answering JSON strings on the event loop. Not installed = an empty answer.
+struct FakePrivateAi {
+    using StrCb = std::function<void(std::string)>;
+    bool installed = false, ready = false, fail = false;
+    int jobPolls = 2;                 // job() says running this many times first
+    std::string lastRequest, cancelled;
+    std::map<std::string, int> polls;
+    void later(StrCb cb, std::string v) { QTimer::singleShot(5, [cb, v] { cb(v); }); }
+    std::string off() const { return ""; }
+    void describeAsync(StrCb cb) {
+        if (!installed) return later(cb, off());
+        nlohmann::json d = {{"ok", true}, {"protocol", "ai-connector/1"}, {"name", "Private AI (test)"}, {"privacy", "local"}, {"ready", ready},
+                            {"setup", ready ? nlohmann::json::array() : nlohmann::json::array({{{"label", "Allow it to pay"}, {"help", "Open the wallet"}}})},
+                            {"stats", {{"spent", 3}}}};
+        later(cb, d.dump());
+    }
+    void modelsAsync(StrCb cb) {
+        if (!installed) return later(cb, off());
+        later(cb, nlohmann::json({{"ok", true}, {"models", {{{"id", "qwen/x"}, {"name", "qwen/x"}, {"privacy", "tee-e2ee"}, {"tools", false}, {"price", {{"in", 6}, {"out", 36}}}}}}}).dump());
+    }
+    void chatAsync(const std::string& req, StrCb cb) {
+        if (!installed) return later(cb, off());
+        lastRequest = req;
+        later(cb, nlohmann::json({{"ok", true}, {"job", "pj1"}}).dump());
+    }
+    void jobAsync(const std::string& id, StrCb cb) {
+        if (polls[id]++ < jobPolls) return later(cb, nlohmann::json({{"ok", true}, {"state", "running"}}).dump());
+        if (fail) return later(cb, nlohmann::json({{"ok", true}, {"state", "failed"}, {"error", "the enclave check failed"}}).dump());
+        const auto q = nlohmann::json::parse(lastRequest);
+        nlohmann::json resp = {{"choices", {{{"index", 0}, {"message", {{"role", "assistant"}, {"content", "sealed: " + q["messages"].back()["content"].get<std::string>()}}}, {"finish_reason", "stop"}}}},
+                               {"usage", {{"prompt_tokens", 10}, {"completion_tokens", 4}, {"total_tokens", 14}}}};
+        later(cb, nlohmann::json({{"ok", true}, {"state", "done"}, {"result", {{"response", resp}, {"cost", 2}, {"fair", 2}, {"overcharged", 0}}}}).dump());
+    }
+    void cancelAsync(const std::string& id, StrCb cb) { cancelled = id; later(cb, R"({"ok":true})"); }
+};
+struct FakeModules { FakePrivateAi private_ai_core; };
+
 class LogosModuleContext {
 public:
     virtual ~LogosModuleContext() = default;
+    FakeModules& modules() { return m_fakeModules; }
     void fakeStart() { onContextReady(); }
     const std::string& instancePersistencePath() const { return m_fakePersist; }
     std::string m_fakePersist;
+    FakeModules m_fakeModules;
 protected:
     virtual void onContextReady() {}
 };
