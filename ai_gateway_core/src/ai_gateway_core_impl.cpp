@@ -169,7 +169,7 @@ constexpr size_t kMaxInstructionChars = 8000;     // the user's own instructions
 constexpr int kModuleProbeMs = 30000;
 // Connector modules this build knows (each an optional dependency with a contract): installed ones
 // appear as connectors; their answers arrive as whole messages.
-const char* const kConnectorModules[] = {"private_ai_core"};
+const char* const kConnectorModules[] = {"private_ai_core", "routstr_core"};
 // a connector module is third-party code: a field of the wrong type is false, never an exception (PA-9)
 bool jtrue(const nlohmann::json& o, const char* k) { return o.is_object() && o.contains(k) && o[k].is_boolean() && o[k].get<bool>(); }
 }  // namespace
@@ -1152,16 +1152,17 @@ void AiGatewayCoreImpl::moduleCall(const std::string& name, const std::string& m
         }
     };
     try {
-        if (name == "private_ai_core") {
-            auto& m = modules().private_ai_core;
+        // every connector module has the same five methods; only the typed wrapper differs
+        auto dispatch = [&](auto& m) {
             if (method == "describe") m.describeAsync(done);
             else if (method == "models") m.modelsAsync(done);
             else if (method == "chat") m.chatAsync(arg, done);
             else if (method == "job") m.jobAsync(arg, done);
             else if (method == "cancel") m.cancelAsync(arg, done);
             else cb(json({{"ok", false}, {"error", "unknown method"}}));
-            return;
-        }
+        };
+        if (name == "private_ai_core") { dispatch(modules().private_ai_core); return; }
+        if (name == "routstr_core") { dispatch(modules().routstr_core); return; }
     } catch (const std::exception& e) { cb(json({{"ok", false}, {"error", e.what()}})); return; }
     cb(json({{"ok", false}, {"error", "unknown connector module"}}));
 }

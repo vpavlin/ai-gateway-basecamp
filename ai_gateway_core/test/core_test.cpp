@@ -354,6 +354,23 @@ int main(int argc, char** argv) {
         core.refreshModels();
         CHECK(waitUntil([&] { return modConn().is_null() && J(core.models()).size() == before; }, 3000), "uninstalled: the connector and its models go");
     }
+    {
+        // a second connector module (Routstr): same contract, its own privacy
+        auto& rs = core.modules().routstr_core;
+        const size_t before = J(core.models()).size();
+        rs.installed = true; rs.ready = true; rs.privacy = "standard"; rs.name = "Routstr (test)"; rs.jobPolls = 0;
+        core.refreshModels();
+        CHECK(waitUntil([&] { return J(core.models()).size() == before + 1; }, 3000), "routstr_core: its models join");
+        json rm = json::object(); for (auto& m : J(core.models())) if (m.value("connector", "") == "routstr_core") rm = m;
+        CHECK(rm.value("id", "") == "routstr_core/qwen/x" && rm.value("privacy", "") == "standard", "routstr_core: a model can't claim more than its connector (standard): " + rm.value("privacy", std::string()));
+        json c5 = J(core.chat("tester", R"({"model":"routstr_core/qwen/x","messages":[{"role":"user","content":"paid in sats"}]})"));
+        const std::string rj = c5.value("jobId", "");
+        CHECK(waitUntil([&] { return J(core.job(rj)).value("state", "") != "running"; }, 5000) && J(core.job(rj)).value("text", "") == "sealed: paid in sats", "routstr_core: chat routed to it");
+        CHECK(!J(core.chat("tester", R"({"model":"routstr_core/qwen/x","minPrivacy":"tee","messages":[{"role":"user","content":"x"}]})")).value("ok", true), "routstr_core: not used when an app asks for more privacy");
+        rs.installed = false;
+        core.refreshModels();
+        CHECK(waitUntil([&] { return J(core.models()).size() == before; }, 3000), "routstr_core: uninstalled, its models go");
+    }
 
     fake.kill(); fake.waitForFinished();
     std::printf("\n%d/%d checks passed\n", checks - failures, checks);

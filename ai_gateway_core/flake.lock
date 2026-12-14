@@ -33,7 +33,28 @@
         ]
       },
       "locked": {
-        "narHash": "sha256-eHSC9+qHQLe95vNtCdUBuSCqtq7Ee06Uu+Or6ct4zVA=",
+        "narHash": "sha256-m6kqZxPdf4mASmggrqVnWJqNboBEadC4HFAMfcKWMn8=",
+        "path": "/home/vpavlin/logos-cashu-wallet/cashu_wallet_module",
+        "type": "path"
+      },
+      "original": {
+        "path": "/home/vpavlin/logos-cashu-wallet/cashu_wallet_module",
+        "type": "path"
+      }
+    },
+    "cashu_wallet_module_2": {
+      "inputs": {
+        "logos-module-builder": [
+          "routstr_core",
+          "logos-module-builder"
+        ],
+        "tor_module": [
+          "routstr_core",
+          "tor_module"
+        ]
+      },
+      "locked": {
+        "narHash": "sha256-m6kqZxPdf4mASmggrqVnWJqNboBEadC4HFAMfcKWMn8=",
         "path": "/home/vpavlin/logos-cashu-wallet/cashu_wallet_module",
         "type": "path"
       },
@@ -2166,7 +2187,7 @@
         "tor_module": "tor_module"
       },
       "locked": {
-        "narHash": "sha256-LWP8c4xWyjVINIdDaK5NdKMWJ9uGozQOSqNHKiOyScw=",
+        "narHash": "sha256-YxyNnOhHJOTe/GyoSBp9iny5Qpx6REdhKT1eL0mV7DM=",
         "path": "/home/vpavlin/private-ai-proto/basecamp/private_ai_core",
         "type": "path"
       },
@@ -2178,7 +2199,26 @@
     "root": {
       "inputs": {
         "logos-module-builder": "logos-module-builder",
-        "private_ai_core": "private_ai_core"
+        "private_ai_core": "private_ai_core",
+        "routstr_core": "routstr_core"
+      }
+    },
+    "routstr_core": {
+      "inputs": {
+        "cashu_wallet_module": "cashu_wallet_module_2",
+        "logos-module-builder": [
+          "logos-module-builder"
+        ],
+        "tor_module": "tor_module_2"
+      },
+      "locked": {
+        "narHash": "sha256-KQYz07yml6lCuKd/97RxtuyKj1v3iYf/hzc0IplpTec=",
+        "path": "/home/vpavlin/private-ai-proto/basecamp/routstr_core",
+        "type": "path"
+      },
+      "original": {
+        "path": "/home/vpavlin/private-ai-proto/basecamp/routstr_core",
+        "type": "path"
       }
     },
     "rust-overlay": {
@@ -2206,6 +2246,28 @@
       "inputs": {
         "logos-module-builder": [
           "private_ai_core",
+          "logos-module-builder"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796847764,
+        "narHash": "sha256-2f0TE7hETR1xEbg9bjmpudDqFdbpcBg6OsDDxNSqJ70=",
+        "owner": "logos-co",
+        "repo": "logos-tor-module",
+        "rev": "9f12105ee9449cc0b57523c4c92ad8c2f7fc99dd",
+        "type": "github"
+      },
+      "original": {
+        "owner": "logos-co",
+        "repo": "logos-tor-module",
+        "rev": "9f12105ee9449cc0b57523c4c92ad8c2f7fc99dd",
+        "type": "github"
+      }
+    },
+    "tor_module_2": {
+      "inputs": {
+        "logos-module-builder": [
+          "routstr_core",
           "logos-module-builder"
         ]
       },

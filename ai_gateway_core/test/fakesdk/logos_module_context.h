@@ -13,6 +13,7 @@
 struct FakePrivateAi {
     using StrCb = std::function<void(std::string)>;
     bool installed = false, ready = false, fail = false, badTypes = false;
+    std::string privacy = "local", name = "Private AI (test)";
     int jobPolls = 2;                 // job() says running this many times first
     std::string lastRequest, cancelled;
     std::map<std::string, int> polls;
@@ -21,7 +22,7 @@ struct FakePrivateAi {
     void describeAsync(StrCb cb) {
         if (!installed) return later(cb, off());
         if (badTypes) return later(cb, R"({"ok":"yes","ready":"yes","name":7,"setup":"x"})");
-        nlohmann::json d = {{"ok", true}, {"protocol", "ai-connector/1"}, {"name", "Private AI (test)"}, {"privacy", "local"}, {"ready", ready},
+        nlohmann::json d = {{"ok", true}, {"protocol", "ai-connector/1"}, {"name", name}, {"privacy", privacy}, {"ready", ready},
                             {"setup", ready ? nlohmann::json::array() : nlohmann::json::array({{{"label", "Allow it to pay"}, {"help", "Open the wallet"}}})},
                             {"stats", {{"spent", 3}}}};
         later(cb, d.dump());
@@ -45,7 +46,7 @@ struct FakePrivateAi {
     }
     void cancelAsync(const std::string& id, StrCb cb) { cancelled = id; later(cb, R"({"ok":true})"); }
 };
-struct FakeModules { FakePrivateAi private_ai_core; };
+struct FakeModules { FakePrivateAi private_ai_core; FakePrivateAi routstr_core; };
 
 class LogosModuleContext {
 public:

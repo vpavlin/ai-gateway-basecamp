@@ -8,6 +8,10 @@
       url = "path:/home/vpavlin/private-ai-proto/basecamp/private_ai_core";
       inputs.logos-module-builder.follows = "logos-module-builder";
     };
+    routstr_core = {
+      url = "path:/home/vpavlin/private-ai-proto/basecamp/routstr_core";
+      inputs.logos-module-builder.follows = "logos-module-builder";
+    };
   };
 
   # mkLogosModule: a headless core module; the plugin glue is generated from
