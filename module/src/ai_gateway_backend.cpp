@@ -1,10 +1,20 @@
 #include "ai_gateway_backend.h"
 
+#include <QDateTime>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonValue>
 #include <QMetaObject>
 #include <QPointer>
+#include <QTimer>
+#include <cmath>
+
+// LogosModules (behind modules()), generated from metadata.json#dependencies: its LogosAPI
+// carries this backend's own credentials, which a call needs.
+#include "logos_sdk.h"
 
 namespace {
-const char* kCore = "ai_gateway_core";
+const QString kCore = QStringLiteral("ai_gateway_core");
 constexpr int kTimeoutMs = 20000;
 
 // A method name the view may ask for: letters, digits and '_' only.
@@ -16,39 +26,45 @@ bool plainName(const QString& m)
     return true;
 }
 
+// The view's JSON arguments, with whole numbers as integers (amounts are integers).
+QVariantList toArgs(const QJsonArray& a)
+{
+    QVariantList out;
+    for (const QJsonValue& v : a) {
+        if (v.isDouble() && std::floor(v.toDouble()) == v.toDouble() && std::fabs(v.toDouble()) < 9e15)
+            out << QVariant::fromValue(qlonglong(v.toDouble()));
+        else
+            out << v.toVariant();
+    }
+    return out;
+}
+
 // The core answers JSON text; hand the view that text as it is.
-QString asText(const nlohmann::json& v)
+QString asText(const QVariant& v)
 {
-    if (v.is_null()) return QString();
-    if (v.is_string()) return QString::fromStdString(v.get<std::string>());
-    return QString::fromStdString(v.dump());
+    if (!v.isValid() || v.isNull()) return QString();
+    if (v.typeId() == QMetaType::QString) return v.toString();
+    return QString::fromUtf8(QJsonDocument::fromVariant(v).toJson(QJsonDocument::Compact));
 }
-}
-
-logos::LpClient& AiGatewayBackend::core()
-{
-    if (!m_core) m_core = std::make_unique<logos::LpClient>(kCore, moduleName());
-    return *m_core;
-}
-
-void AiGatewayBackend::relay(const char* event)
-{
-    QPointer<AiGatewaySimpleSource> self(this);
-    const QString name = QString::fromLatin1(event);
-    auto sub = core().subscribe(event, [self, name](nlohmann::json data) {
-        const QString text = QString::fromStdString(data.dump());
-        QMetaObject::invokeMethod(self, [self, name, text] {
-            if (self) emit self->moduleEvent(name, text);
-        }, Qt::QueuedConnection);
-    });
-    if (name == QLatin1String("jobUpdate")) m_jobUpdate = std::move(sub);
-    else m_modelsChanged = std::move(sub);
 }
 
 void AiGatewayBackend::onContextReady()
 {
-    relay("jobUpdate");
-    relay("modelsChanged");
+    // The runtime refuses calls made from inside onContextReady ("auth token not recognized"):
+    // subscribe, and let calls through, a moment later.
+    m_openAt = QDateTime::currentMSecsSinceEpoch() + 1000;
+    QPointer<AiGatewaySimpleSource> self(this);
+    QTimer::singleShot(1000, [this, self] {
+        if (!self) return;
+        for (const QString& name : { QStringLiteral("jobUpdate"), QStringLiteral("modelsChanged") }) {
+            modules().ai_gateway_core.on(name, [self, name](const QVariantList& args) {
+                const QString text = QString::fromUtf8(QJsonDocument(QJsonArray::fromVariantList(args)).toJson(QJsonDocument::Compact));
+                QMetaObject::invokeMethod(self, [self, name, text] {
+                    if (self) emit self->moduleEvent(name, text);
+                }, Qt::QueuedConnection);
+            });
+        }
+    });
 }
 
 void AiGatewayBackend::call(QString id, QString method, QString argsJson)
@@ -59,11 +75,20 @@ void AiGatewayBackend::call(QString id, QString method, QString argsJson)
             if (self) emit self->reply(id, result);
         }, Qt::QueuedConnection);
     };
-    auto args = nlohmann::json::parse(argsJson.toStdString(), nullptr, false);
-    if (!plainName(method) || !args.is_array()) {
+    const QJsonDocument doc = QJsonDocument::fromJson(argsJson.toUtf8());
+    if (!plainName(method) || !doc.isArray()) {
         answer(QStringLiteral("{\"ok\":false,\"error\":\"bad call\"}"));
         return;
     }
-    core().invokeAsync(method.toStdString(), args,
-                       [answer](nlohmann::json v) { answer(asText(v)); }, kTimeoutMs);
+    const QVariantList args = toArgs(doc.array());
+    auto send = [this, self, method, args, answer] {
+        if (!self) return;
+        LogosAPIClient* client = modules().api ? modules().api->getClient(kCore) : nullptr;
+        if (!client) { answer(QString()); return; }
+        client->invokeRemoteMethodAsync(kCore, method, args,
+            [answer](QVariant v) { answer(asText(v)); }, Timeout(kTimeoutMs));
+    };
+    const qint64 wait = m_openAt - QDateTime::currentMSecsSinceEpoch();
+    if (wait > 0) QTimer::singleShot(int(wait), send);
+    else send();
 }
