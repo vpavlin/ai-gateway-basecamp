@@ -10,6 +10,10 @@
 #include <algorithm>
 #include "aigw_server.hpp"
 #include "logos_lp_client.h"   // connector modules, called by name
+#include "logos_caller.h"      // saved chats answer only the view
+#include <QDir>
+#include <QFileInfo>
+#include <QFile>
 
 #include <QCoreApplication>
 #include <QMetaObject>
@@ -1363,4 +1367,95 @@ void AiGatewayCoreImpl::pollModuleJob(std::shared_ptr<Job> j) {
             finishJob(j, "done", "");
         });
     });
+}
+
+// ── saved chats (the view's history) ─────────────────────────────────────────────────
+// Kept in the gateway's private data directory, one file each; only the AI Gateway view's backend may
+// read or change them (another app asking for AI never sees the user's own chats).
+namespace {
+constexpr size_t kMaxChats = 500;
+constexpr size_t kMaxChatBytes = 4u << 20;
+constexpr size_t kMaxChatMessages = 2000;
+bool viewCaller() {
+    const auto& c = logos::currentCaller();
+    return c.isModule("ai_gateway_backend") || c.isModule("ai_gateway");
+}
+bool chatIdOk(const std::string& id) {
+    if (id.size() < 8 || id.size() > 64) return false;
+    for (char ch : id) if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
+    return true;
+}
+std::string chatsDir(const std::string& dataDir) {
+    const std::string d = dataDir + "/chats";
+    QDir().mkpath(QString::fromStdString(d));
+    ::chmod(d.c_str(), 0700);
+    return d;
+}
+}  // namespace
+std::string AiGatewayCoreImpl::chatList() {
+    if (!viewCaller()) return json({{"ok", false}, {"error", "not allowed"}}).dump();
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    json out = json::array();
+    const QDir dir(QString::fromStdString(chatsDir(m_dataDir)));
+    for (const auto& f : dir.entryInfoList(QStringList() << "*.json", QDir::Files)) {
+        const json c = readJsonFile(f.absoluteFilePath().toStdString(), json());
+        if (!c.is_object()) continue;
+        out.push_back(json({{"id", jstr(c, "id")}, {"title", jstr(c, "title")}, {"model", jstr(c, "model")},
+                            {"turns", c.contains("messages") && c["messages"].is_array() ? (int)c["messages"].size() : 0},
+                            {"updatedAt", c.value("updatedAt", 0LL)}}));
+    }
+    std::sort(out.begin(), out.end(), [](const json& a, const json& b) { return a.value("updatedAt", 0LL) > b.value("updatedAt", 0LL); });
+    return json({{"ok", true}, {"chats", out}}).dump();
+}
+std::string AiGatewayCoreImpl::chatLoad(std::string chatId) {
+    if (!viewCaller()) return json({{"ok", false}, {"error", "not allowed"}}).dump();
+    if (!chatIdOk(chatId)) return json({{"ok", false}, {"error", "no such chat"}}).dump();
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    const json c = readJsonFile(chatsDir(m_dataDir) + "/" + chatId + ".json", json());
+    if (!c.is_object()) return json({{"ok", false}, {"error", "no such chat"}}).dump();
+    return json({{"ok", true}, {"chat", c}}).dump();
+}
+std::string AiGatewayCoreImpl::chatStore(std::string chatJson) {
+    if (!viewCaller()) return json({{"ok", false}, {"error", "not allowed"}}).dump();
+    if (chatJson.size() > kMaxChatBytes) return json({{"ok", false}, {"error", "the chat is too long to keep"}}).dump();
+    json in;
+    try { in = json::parse(chatJson); } catch (...) { return json({{"ok", false}, {"error", "not JSON"}}).dump(); }
+    if (!in.is_object() || !in.contains("messages") || !in["messages"].is_array()) return json({{"ok", false}, {"error", "expected {messages: [...]}"}}).dump();
+    if (in["messages"].size() > kMaxChatMessages) return json({{"ok", false}, {"error", "the chat is too long to keep"}}).dump();
+    // only what the view shows: roles it knows, text, and the labels it puts on answers
+    json msgs = json::array();
+    for (const auto& m : in["messages"]) {
+        const std::string role = jstr(m, "role");
+        if (role != "user" && role != "assistant" && role != "error") continue;
+        json k = {{"role", role}, {"content", jstr(m, "content")}};
+        for (const char* f : {"model", "privacy"}) if (!jstr(m, f).empty()) k[f] = jstr(m, f).substr(0, 256);
+        if (m.contains("stats") && m["stats"].is_object()) k["stats"] = m["stats"];
+        msgs.push_back(k);
+    }
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    const std::string dir = chatsDir(m_dataDir);
+    std::string id = jstr(in, "id");
+    json prev;
+    if (!id.empty()) {
+        if (!chatIdOk(id)) return json({{"ok", false}, {"error", "bad chat id"}}).dump();
+        prev = readJsonFile(dir + "/" + id + ".json", json());
+    } else {
+        id = randomHex(12);
+    }
+    const long long now = nowMs();
+    json c = {{"id", id}, {"title", jstr(in, "title").substr(0, 120)}, {"model", jstr(in, "model").substr(0, 256)}, {"messages", msgs},
+              {"createdAt", prev.is_object() ? prev.value("createdAt", now) : now}, {"updatedAt", now}};
+    writePrivateFile(dir + "/" + id + ".json", c.dump());
+    // keep the newest kMaxChats
+    QDir qd(QString::fromStdString(dir));
+    auto files = qd.entryInfoList(QStringList() << "*.json", QDir::Files, QDir::Time);
+    for (int i = (int)kMaxChats; i < files.size(); ++i) QFile::remove(files[i].absoluteFilePath());
+    return json({{"ok", true}, {"id", id}}).dump();
+}
+std::string AiGatewayCoreImpl::chatDelete(std::string chatId) {
+    if (!viewCaller()) return json({{"ok", false}, {"error", "not allowed"}}).dump();
+    if (!chatIdOk(chatId)) return json({{"ok", false}, {"error", "no such chat"}}).dump();
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    const bool gone = QFile::remove(QString::fromStdString(chatsDir(m_dataDir) + "/" + chatId + ".json"));
+    return json({{"ok", gone}}).dump();
 }

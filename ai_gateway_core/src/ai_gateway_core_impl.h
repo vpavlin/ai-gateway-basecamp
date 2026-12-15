@@ -69,6 +69,15 @@ public:
     // End a session by its id or its handle (stops a running answer, forgets its history): {ok}
     std::string closeSession(std::string sessionId);
 
+    // Saved chats of the AI Gateway view (only its own backend may call these): {ok, chats: [{id, title, model, turns, updatedAt}]}, newest first
+    std::string chatList();
+    // One saved chat: {ok, chat: {id, title, model, messages: [{role, content, model?, privacy?}], createdAt, updatedAt}}
+    std::string chatLoad(std::string chatId);
+    // Save a chat; a new one when chatJson has no id: {id?, title, model, messages}. Returns {ok, id}
+    std::string chatStore(std::string chatJson);
+    // Delete a saved chat: {ok}
+    std::string chatDelete(std::string chatId);
+
 protected:
     void onContextReady() override;
 

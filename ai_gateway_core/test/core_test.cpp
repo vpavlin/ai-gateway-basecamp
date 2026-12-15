@@ -1,5 +1,6 @@
 // ai_gateway_core end-to-end test: the REAL core (ai_gateway_core_impl.cpp + aigw_server.cpp) against a fake
 // OpenAI-compatible provider (fake_openai.py), outside nix/Basecamp. Run with test/run-tests.sh.
+#include "logos_caller.h"
 #include "ai_gateway_core_impl.h"
 
 #include <QCoreApplication>
@@ -388,6 +389,23 @@ int main(int argc, char** argv) {
         bool askedRoutstr = false; for (auto& n : core.modules().asked) if (n == "routstr_core") askedRoutstr = true;
         CHECK(!askedRoutstr, "a removed module is no longer called");
         for (auto& n : core.modules().asked) CHECK(n == "private_ai_core" || n == "routstr_core", "only known connector modules are called: " + n);
+    }
+
+    std::printf("saved chats (the view's history):\n");
+    {
+        logos::fakeCaller().name = "ai_gateway_backend";
+        json st = J(core.chatStore(R"({"title":"Capitals","model":"m1","messages":[{"role":"user","content":"capital of France?"},{"role":"assistant","content":"Paris","model":"m1"},{"role":"system","content":"dropped"}]})"));
+        CHECK(st.value("ok", false) && st.value("id", "").size() >= 8, "a chat is saved and gets an id");
+        const std::string cid = st.value("id", "");
+        json ls = J(core.chatList());
+        CHECK(ls.value("ok", false) && ls["chats"].size() == 1 && ls["chats"][0].value("title", "") == "Capitals" && ls["chats"][0].value("turns", 0) == 2, "listed with its title; roles the view doesn't show are not kept");
+        json up = J(core.chatStore(json({{"id", cid}, {"title", "Capitals"}, {"model", "m1"}, {"messages", json::array({json({{"role", "user"}, {"content", "a"}}), json({{"role", "assistant"}, {"content", "b"}}), json({{"role", "user"}, {"content", "c"}})})}}).dump()));
+        CHECK(up.value("id", "") == cid && J(core.chatLoad(cid))["chat"]["messages"].size() == 3, "saving again updates the same chat");
+        CHECK(!J(core.chatLoad("../../settings")).value("ok", true), "a path is not a chat id");
+        logos::fakeCaller().name = "some_other_app";
+        CHECK(!J(core.chatList()).value("ok", true) && !J(core.chatLoad(cid)).value("ok", true) && !J(core.chatDelete(cid)).value("ok", true), "another module can't read or delete the user's chats");
+        logos::fakeCaller().name = "ai_gateway_backend";
+        CHECK(J(core.chatDelete(cid)).value("ok", false) && J(core.chatList())["chats"].empty(), "a chat can be deleted");
     }
 
     fake.kill(); fake.waitForFinished();

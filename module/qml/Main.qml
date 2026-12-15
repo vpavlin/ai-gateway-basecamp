@@ -44,6 +44,9 @@ Item {
     property string toastMsg: ""
     // chat
     property var chatMessages: []          // [{role, content, model?, privacy?}]
+    property string chatId: ""             // the saved chat being shown ("" until its first message)
+    property var chatList: []              // saved chats: [{id, title, model, turns, updatedAt}], newest first
+    property string confirmDelete: ""      // the saved chat whose delete was clicked once
     property string chatModel: ""
     property string chatJob: ""
     property string chatWatch: ""          // the job's public id in jobUpdate events (they carry no content)
@@ -197,17 +200,69 @@ Item {
     function presetById(id) { for (var i = 0; i < presetList.length; i++) if (presetList[i].id === id) return presetList[i]; return null }
 
     // ── chat ──
+    // What the model sees: the conversation without error notes, and without a question that got no answer
+    // (a failed turn stays on screen, with Try again, but isn't sent with the next one).
+    function contextOf(msgs) {
+        var out = []
+        for (var i = 0; i < msgs.length; i++) {
+            var m = msgs[i]
+            if (m.role !== "user" && m.role !== "assistant") continue
+            if (m.role === "user" && i + 1 < msgs.length && msgs[i + 1].role === "error") continue
+            if (m.role === "assistant" && !String(m.content || "").trim()) continue
+            out.push({ role: m.role, content: m.content })
+        }
+        return out
+    }
     function sendChat(text) {
         if (!text.trim() || chatJob) return
         if (!chatModel) { toast("Set up a connector first (Connectors)"); return }
         var msgs = chatMessages.slice(); msgs.push({ role: "user", content: text })
         chatMessages = msgs
-        var req = { model: chatModel, messages: msgs.map(function (m) { return { role: m.role, content: m.content } }) }
+        var req = { model: chatModel, messages: contextOf(msgs) }
         call("chat", ["ai_gateway", JSON.stringify(req)], function (r) {
             var v = parse(r)
-            if (!v || !v.ok) { toast(v && v.error ? v.error : "AI Gateway core didn't answer"); return }
+            if (!v || !v.ok) {
+                var m2 = chatMessages.slice(); m2.push({ role: "error", content: v && v.error ? v.error : "AI Gateway core didn't answer" })
+                chatMessages = m2; saveChat(); return
+            }
             chatJob = v.jobId; chatWatch = v.watchId || ""; chatPartial = ""
         })
+    }
+    // Ask the same question again after an error: the failed turn goes, the question is sent anew.
+    function retryAt(index) {
+        if (chatJob) return
+        var q = index > 0 && chatMessages[index - 1].role === "user" ? chatMessages[index - 1].content : ""
+        if (!q) return
+        var msgs = chatMessages.slice(); msgs.splice(index - 1, 2); chatMessages = msgs
+        sendChat(q)
+    }
+    // ── saved chats (kept by the gateway core, in its private data) ──
+    function loadChats() { call("chatList", [], function (r) { var v = parse(r); if (v && v.ok) chatList = v.chats || [] }) }
+    function chatTitle(msgs) {
+        for (var i = 0; i < msgs.length; i++) if (msgs[i].role === "user") { var t = String(msgs[i].content).replace(/\s+/g, " ").trim(); return t.length > 60 ? t.substring(0, 57) + "…" : t }
+        return "New chat"
+    }
+    function saveChat() {
+        if (!chatMessages.length) return
+        var c = { id: chatId, title: chatTitle(chatMessages), model: chatModel, messages: chatMessages }
+        call("chatStore", [JSON.stringify(c)], function (r) { var v = parse(r); if (v && v.ok) { chatId = v.id; loadChats() } else if (v && v.error) toast("Couldn't keep this chat: " + v.error) })
+    }
+    function openChat(id) {
+        if (chatJob) { toast("Wait for the answer, or press Stop"); return }
+        call("chatLoad", [id], function (r) {
+            var v = parse(r); if (!v || !v.ok) { toast(v && v.error ? v.error : "Couldn't open it"); return }
+            chatId = v.chat.id; chatMessages = v.chat.messages || []; chatPartial = ""
+            if (v.chat.model && modelById(v.chat.model)) chatModel = v.chat.model
+        })
+    }
+    function newChat() { if (chatJob) return; chatId = ""; chatMessages = []; chatPartial = "" }
+    function deleteChat(id) {
+        call("chatDelete", [id], function () { if (id === chatId) { chatId = ""; chatMessages = [] } loadChats() })
+    }
+    function chatWhen(ms) {
+        var d = new Date(Number(ms || 0)), now = new Date()
+        if (d.toDateString() === now.toDateString()) return Qt.formatTime(d, "HH:mm")
+        return Qt.formatDate(d, "d MMM")
     }
     function onJobUpdate(id, u) {
         if (id === chatJob) {
@@ -217,6 +272,7 @@ Item {
                 if (u.state === "done") msgs.push({ role: "assistant", content: u.text || chatPartial, model: u.model, privacy: u.privacy, stats: u.stats || null })
                 else msgs.push({ role: "error", content: u.state === "cancelled" ? "Stopped." : (u.error || "failed") })
                 chatMessages = msgs; chatJob = ""; chatPartial = ""
+                saveChat()
                 refresh()
             }
         }
@@ -364,6 +420,7 @@ Item {
     Timer { interval: 4000; running: true; repeat: true; onTriggered: if (!root.chatJob && !root.intentJob) root.refresh() }
     Component.onCompleted: {
         call("presets", [], function (r) { var v = parse(r); if (v) presetList = v })
+        loadChats()
         refresh()
     }
 
@@ -406,62 +463,99 @@ Item {
         Item {
             Layout.fillWidth: true; Layout.fillHeight: true
 
-            // ── Chat ──
-            ColumnLayout {
-                anchors.fill: parent; anchors.margins: 18; spacing: 10
+            // ── Chat: saved chats on the left, the conversation on the right ──
+            RowLayout {
+                anchors.fill: parent; anchors.margins: 18; spacing: 14
                 visible: root.page === "chat"
-                RowLayout {
-                    Layout.fillWidth: true
-                    Text { textFormat: Text.PlainText; text: "Model"; color: root.cSec }
-                    ModelPicker {
-                        objectName: "chatPicker"; Layout.preferredWidth: 460
-                        models: root.modelList; pinned: root.pinnedList(); current: root.chatModel; speeds: root.speedMap()
-                        onPicked: function (id) { root.chatModel = id }
-                        onPinToggled: function (id) { root.togglePin(id) }
-                    }
-                    Item { Layout.fillWidth: true }
-                    Btn { text: "New chat"; onClicked: { root.chatMessages = []; root.chatPartial = "" } }
-                }
-                Text { textFormat: Text.PlainText;
-                    visible: root.modelList.length === 0
-                    Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec
-                    text: "No models yet. Open Connectors and set up a local runtime (Ollama is the easiest) or a private provider."
-                }
-                ListView {
-                    id: chatView
-                    Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 10
-                    model: root.chatMessages.length + (root.chatJob ? 1 : 0)
-                    onCountChanged: positionViewAtEnd()
-                    delegate: Rectangle {
-                        property var m: index < root.chatMessages.length ? root.chatMessages[index] : { role: "assistant", content: root.chatPartial || "…" }
-                        width: chatView.width; radius: 8
-                        color: m.role === "user" ? root.cRaised : m.role === "error" ? Theme.colors.getColor(root.cBad, 0.15) : root.cSurface
-                        height: body.implicitHeight + meta.implicitHeight + 24
-                        Text { textFormat: Text.PlainText; id: meta; x: 12; y: 8; color: root.cTert; font.pixelSize: 11
-                               text: m.role === "user" ? "You" : m.role === "error" ? "Error" : ("AI" + (m.model ? "  ·  " + m.model : "") + (m.privacy ? "  ·  " + (root.tierNames[m.privacy] || m.privacy) : "") + root.speedText(m.stats)) }
-                        TextEdit { id: body; x: 12; y: meta.y + meta.implicitHeight + 4; width: parent.width - 24; readOnly: true; selectByMouse: true
-                                   wrapMode: TextEdit.Wrap; color: root.cText; font.pixelSize: 14; text: m.content }
-                    }
-                }
-                RowLayout {
-                    Layout.fillWidth: true
-                    ScrollView {
-                        Layout.fillWidth: true; Layout.preferredHeight: Math.min(Math.max(chatInput.implicitHeight, 46), 180)
-                        LogosTextArea {
-                            id: chatInput; objectName: "chatInput"
-                            wrapMode: TextArea.Wrap
-                            placeholderText: "Ask anything  (Enter sends, Shift+Enter for a new line)"
-                            // Enter sends; Shift+Enter (and IME composition) inserts a new line as usual
-                            Keys.onPressed: function (e) {
-                                if ((e.key === Qt.Key_Return || e.key === Qt.Key_Enter) && !(e.modifiers & Qt.ShiftModifier) && chatInput.preeditText === "") {
-                                    e.accepted = true
-                                    if (!root.chatJob && chatInput.text.trim()) { root.sendChat(chatInput.text); chatInput.text = "" }
-                                }
+                ColumnLayout {
+                    Layout.preferredWidth: 230; Layout.maximumWidth: 230; Layout.fillHeight: true; spacing: 6
+                    Btn { Layout.fillWidth: true; text: "+  New chat"; enabled: !root.chatJob; onClicked: root.newChat() }
+                    Text { textFormat: Text.PlainText; visible: root.chatList.length === 0; Layout.fillWidth: true; wrapMode: Text.Wrap
+                           color: root.cTert; font.pixelSize: 12; text: "Your chats are kept here, on this computer. Pick one to continue it." }
+                    ListView {
+                        id: chatsView
+                        Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 2
+                        model: root.chatList
+                        delegate: Rectangle {
+                            width: chatsView.width; height: 46; radius: 6
+                            color: modelData.id === root.chatId ? root.cRaised : (rowArea.containsMouse ? root.cSurface : "transparent")
+                            MouseArea { id: rowArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        onClicked: { root.confirmDelete = ""; root.openChat(modelData.id) } }
+                            Column {
+                                x: 8; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 52
+                                Text { textFormat: Text.PlainText; width: parent.width; elide: Text.ElideRight; color: root.cText; font.pixelSize: 13; text: modelData.title || "Chat" }
+                                Text { textFormat: Text.PlainText; width: parent.width; elide: Text.ElideRight; color: root.cTert; font.pixelSize: 11
+                                       text: root.chatWhen(modelData.updatedAt) + "  ·  " + Math.ceil((modelData.turns || 0) / 2) + (Math.ceil((modelData.turns || 0) / 2) === 1 ? " turn" : " turns") }
+                            }
+                            // delete: a second click confirms
+                            Text {
+                                textFormat: Text.PlainText
+                                visible: rowArea.containsMouse || delArea.containsMouse || root.confirmDelete === modelData.id
+                                anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter
+                                text: root.confirmDelete === modelData.id ? "Delete?" : "✕"
+                                color: root.confirmDelete === modelData.id ? root.cBad : root.cTert; font.pixelSize: 12
+                                MouseArea { id: delArea; anchors.fill: parent; anchors.margins: -6; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                            onClicked: { if (root.confirmDelete === modelData.id) { root.confirmDelete = ""; root.deleteChat(modelData.id) } else root.confirmDelete = modelData.id } }
                             }
                         }
                     }
-                    Btn { Layout.alignment: Qt.AlignBottom; Layout.preferredHeight: 46; primary: !root.chatJob; text: root.chatJob ? "Stop" : "Send"
-                          onClicked: { if (root.chatJob) root.call("cancel", [root.chatJob], null); else { root.sendChat(chatInput.text); chatInput.text = "" } } }
+                }
+                ColumnLayout {
+                    Layout.fillWidth: true; Layout.fillHeight: true; spacing: 10
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Text { textFormat: Text.PlainText; text: "Model"; color: root.cSec }
+                        ModelPicker {
+                            objectName: "chatPicker"; Layout.preferredWidth: 460
+                            models: root.modelList; pinned: root.pinnedList(); current: root.chatModel; speeds: root.speedMap()
+                            onPicked: function (id) { root.chatModel = id }
+                            onPinToggled: function (id) { root.togglePin(id) }
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                    Text { textFormat: Text.PlainText;
+                        visible: root.modelList.length === 0
+                        Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec
+                        text: "No models yet. Open Connectors and set up a local runtime (Ollama is the easiest) or a private provider."
+                    }
+                    ListView {
+                        id: chatView
+                        Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 10
+                        model: root.chatMessages.length + (root.chatJob ? 1 : 0)
+                        onCountChanged: positionViewAtEnd()
+                        delegate: Rectangle {
+                            property var m: index < root.chatMessages.length ? root.chatMessages[index] : { role: "assistant", content: root.chatPartial || "…" }
+                            width: chatView.width; radius: 8
+                            color: m.role === "user" ? root.cRaised : m.role === "error" ? Theme.colors.getColor(root.cBad, 0.15) : root.cSurface
+                            height: body.implicitHeight + meta.implicitHeight + 24 + (retryBtn.visible ? retryBtn.implicitHeight + 8 : 0)
+                            Text { textFormat: Text.PlainText; id: meta; x: 12; y: 8; color: root.cTert; font.pixelSize: 11
+                                   text: m.role === "user" ? "You" : m.role === "error" ? "Error" : ("AI" + (m.model ? "  ·  " + m.model : "") + (m.privacy ? "  ·  " + (root.tierNames[m.privacy] || m.privacy) : "") + root.speedText(m.stats)) }
+                            TextEdit { id: body; x: 12; y: meta.y + meta.implicitHeight + 4; width: parent.width - 24; readOnly: true; selectByMouse: true
+                                       wrapMode: TextEdit.Wrap; color: root.cText; font.pixelSize: 14; text: m.content }
+                            Btn { id: retryBtn; visible: m.role === "error" && index > 0 && index === root.chatMessages.length - 1 && root.chatMessages[index - 1].role === "user"
+                                  x: 12; y: body.y + body.implicitHeight + 6; text: "Try again"; enabled: !root.chatJob; onClicked: root.retryAt(index) }
+                        }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        ScrollView {
+                            Layout.fillWidth: true; Layout.preferredHeight: Math.min(Math.max(chatInput.implicitHeight, 46), 180)
+                            LogosTextArea {
+                                id: chatInput; objectName: "chatInput"
+                                wrapMode: TextArea.Wrap
+                                placeholderText: "Ask anything  (Enter sends, Shift+Enter for a new line)"
+                                // Enter sends; Shift+Enter (and IME composition) inserts a new line as usual
+                                Keys.onPressed: function (e) {
+                                    if ((e.key === Qt.Key_Return || e.key === Qt.Key_Enter) && !(e.modifiers & Qt.ShiftModifier) && chatInput.preeditText === "") {
+                                        e.accepted = true
+                                        if (!root.chatJob && chatInput.text.trim()) { root.sendChat(chatInput.text); chatInput.text = "" }
+                                    }
+                                }
+                            }
+                        }
+                        Btn { Layout.alignment: Qt.AlignBottom; Layout.preferredHeight: 46; primary: !root.chatJob; text: root.chatJob ? "Stop" : "Send"
+                              onClicked: { if (root.chatJob) root.call("cancel", [root.chatJob], null); else { root.sendChat(chatInput.text); chatInput.text = "" } } }
+                    }
                 }
             }
 
