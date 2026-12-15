@@ -56,6 +56,18 @@ Item {
     // connector editor
     property var editPreset: null
     property string editId: ""
+    // the saved connector being edited (from connectors()): the editor starts from ITS address and tier,
+    // not the preset's, so saving after changing only the key moves nothing and lowers nothing (S5)
+    property var editSaved: null
+    function openEditor(preset, saved) {
+        root.editSaved = saved || null
+        root.editId = saved ? saved.id : ""
+        edTier.value = (saved && saved.preset === "custom" && saved.privacy) ? saved.privacy : "standard"
+        root.editPreset = preset
+        // typing breaks a field's binding: set both outright each time the editor opens
+        edUrl.text = saved ? (saved.baseUrl || "") : ((preset && preset.baseUrl) || "")
+        edKey.text = ""
+    }
     // intent in progress
     property string intentId: ""
     property string intentName: ""
@@ -604,7 +616,7 @@ Item {
                                     ExperimentalBadge { visible: !!(root.presetById(modelData.preset) || {}).experimental }
                                     Item { Layout.fillWidth: true }
                                     Btn { text: "Test"; onClicked: root.call("testConnector", [modelData.id], function () { root.toast("Testing " + modelData.name + "…") }) }
-                                    Btn { visible: modelData.preset !== "module"; text: "Edit"; onClicked: { root.editId = modelData.id; root.editPreset = root.presetById(modelData.preset) } }
+                                    Btn { visible: modelData.preset !== "module"; text: "Edit"; onClicked: root.openEditor(root.presetById(modelData.preset), modelData) }
                                     Btn { visible: modelData.preset === "module" && !!modelData.detected; text: "Use it"; onClicked: root.call("saveConnector", [JSON.stringify({ id: modelData.id, enabled: true })], function () { root.refresh() }) }
                                     Btn { visible: modelData.preset !== "module" || !!modelData.removable; danger: true; text: modelData.preset === "module" && !modelData.fromPreset ? "Stop using" : "Remove"; onClicked: root.call("removeConnector", [modelData.id], function () { root.refresh() }) }
                                 }
@@ -662,7 +674,7 @@ Item {
                                     ExperimentalBadge { visible: !!modelData.experimental }
                                     Text { textFormat: Text.PlainText; text: modelData.blurb; color: root.cSec; font.pixelSize: 11; wrapMode: Text.Wrap; maximumLineCount: modelData.experimental ? 1 : 2; elide: Text.ElideRight; Layout.fillWidth: true }
                                 }
-                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { root.editId = ""; root.editPreset = modelData } }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.openEditor(modelData, null) }
                             }
                         }
                     }
@@ -696,7 +708,7 @@ Item {
                                     ExperimentalBadge { visible: !!modelData.experimental }
                                     Text { textFormat: Text.PlainText; text: modelData.blurb; color: root.cSec; font.pixelSize: 11; wrapMode: Text.Wrap; maximumLineCount: modelData.experimental ? 1 : 2; elide: Text.ElideRight; Layout.fillWidth: true }
                                 }
-                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { root.editId = ""; root.editPreset = modelData } }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.openEditor(modelData, null) }
                             }
                         }
                     }
@@ -712,7 +724,7 @@ Item {
                     id: edCol; width: Math.min(parent.width, 720); spacing: 8
                     property var p: root.editPreset || ({})
                     RowLayout {
-                        Btn { text: "← Back"; onClicked: root.editPreset = null }
+                        Btn { text: "← Back"; onClicked: { root.editPreset = null; root.editSaved = null } }
                         Text { textFormat: Text.PlainText; text: edCol.p.name || ""; color: root.cText; font.pixelSize: 18; font.bold: true }
                     }
                     Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; text: edCol.p.blurb || "" }
@@ -755,7 +767,7 @@ Item {
                         }
                     }
                     Text { textFormat: Text.PlainText; visible: !edCol.p.module; text: "Base URL"; color: root.cSec; Layout.topMargin: 8 }
-                    Field { id: edUrl; visible: !edCol.p.module; Layout.fillWidth: true; text: edCol.p.baseUrl || ""; placeholderText: "https://…/v1" }
+                    Field { id: edUrl; visible: !edCol.p.module; Layout.fillWidth: true; text: root.editSaved ? (root.editSaved.baseUrl || "") : (edCol.p.baseUrl || ""); placeholderText: "https://…/v1" }
                     Text { textFormat: Text.PlainText; visible: !edCol.p.module; text: edCol.p.needsKey ? "API key" : "API key (optional)"; color: root.cSec }
                     Field { id: edKey; visible: !edCol.p.module; Layout.fillWidth: true; echoMode: TextInput.Password; placeholderText: root.editId ? "leave empty to keep the stored key" : "paste the key" }
                     RowLayout {
@@ -776,7 +788,7 @@ Item {
                                     var v = root.parse(r)
                                     if (!v || !v.ok) { root.toast(v && v.error ? v.error : "couldn't save"); return }
                                     root.toast(v.keyCleared ? "Saved. The address moved, so the old key was forgotten: enter the key again." : "Saved - checking the models…")
-                                    root.editPreset = null; edKey.text = ""; root.refresh()
+                                    root.editPreset = null; root.editSaved = null; edKey.text = ""; root.refresh()
                                 })
                             }
                         }

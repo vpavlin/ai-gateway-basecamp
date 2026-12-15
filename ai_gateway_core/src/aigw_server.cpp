@@ -22,7 +22,6 @@ constexpr size_t kMaxHeader = 16u << 10;     // request line + headers
 constexpr int kMaxConnections = 32;          // a same-user process can't exhaust file descriptors
 constexpr int kHeaderTimeoutMs = 5000;       // the headers must arrive within 5 s
 constexpr int kReadTimeoutMs = 30000;        // the whole request within 30 s (no slowloris)
-constexpr qint64 kMinEvictAgeMs = 500;       // a connection this young may still be sending its headers (AG-R4-L5)
 
 std::string lower(std::string s) { std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); }); return s; }
 void send(QTcpSocket* s, int status, const char* reason, const std::string& ctype, const std::string& body) {
@@ -70,25 +69,21 @@ bool LocalServer::start(int port, std::string& error) {
 // computer can open them, no token needed) can't lock out the user's own client (AG-R3-5). Connections
 // that passed the checks hold the token and are never pushed out.
 // What the waiting connections have already sent is read first (a client that sent its headers in the
-// same burst passes the checks and stops waiting). Then the oldest connection that has sent nothing goes;
-// one that has started sending is pushed out only once it is older than kMinEvictAgeMs. A burst of new,
-// silent connections can't push out the user's own request (AG-R4-L5).
+// same burst passes the checks and stops waiting, AG-R4-L5). Then the oldest still waiting goes, and the
+// newcomer always gets a slot: refusing newcomers while slots look "young" let a flood that sends one
+// byte per connection lock the user's own client out (0.2.8 diff review).
 void LocalServer::accept() {
     while (QTcpSocket* s = m_srv->nextPendingConnection()) {
         if (m_open >= kMaxConnections) {
             // read what the waiting connections have sent: the ones that pass the checks stop waiting
             const auto waiting = m_waiting;
             for (const auto& w : waiting) if (w.sock && (w.sock->bytesAvailable() > 0 || w.sock->waitForReadyRead(0))) emit w.sock->readyRead();
-            const qint64 now = QDateTime::currentMSecsSinceEpoch();
             QTcpSocket* oldest = nullptr;
-            for (auto it = m_waiting.begin(); it != m_waiting.end();) {
-                if (!it->sock) { it = m_waiting.erase(it); continue; }
-                if (!it->sock->property("aigwGot").toBool() || now - it->since >= kMinEvictAgeMs) { oldest = it->sock; m_waiting.erase(it); break; }
-                ++it;
+            while (!m_waiting.empty() && !oldest) {
+                if (m_waiting.front().sock) oldest = m_waiting.front().sock;
+                m_waiting.erase(m_waiting.begin());
             }
-            if (!oldest) { s->abort(); s->deleteLater(); continue; }   // every slot is a young, sending client: the newcomer waits its turn
-            oldest->abort();
-            oldest->deleteLater();
+            if (oldest) { oldest->abort(); oldest->deleteLater(); }
         }
         m_open++;
         QObject::connect(s, &QObject::destroyed, m_srv, [this] { m_open--; });
@@ -107,7 +102,6 @@ void LocalServer::accept() {
         auto onRead = [this, s, buf, handled, admitted, scanned, hdrEndAt, contentLength, method, path, chunked] {
             if (*handled) { s->readAll(); return; }
             const QByteArray in = s->readAll();
-            if (!in.isEmpty() && !s->property("aigwGot").toBool()) s->setProperty("aigwGot", true);
             buf->append(in.constData(), (size_t)in.size());
             if (*hdrEndAt == std::string::npos) {
                 // look for the end of the headers in what is new only (and the 3 bytes before it)

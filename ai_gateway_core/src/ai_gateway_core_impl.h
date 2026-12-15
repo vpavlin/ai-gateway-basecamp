@@ -93,6 +93,7 @@ private:
     friend class aigw::LocalServer;
     struct Job;
     struct Session;
+    friend struct AigwTest;   // the tests' window on internals (defined only in test builds)
     using json = nlohmann::json;
     using Sink = std::function<void(const json& update)>;
     // used by the local endpoint: start a job from an already-parsed request, with a sink for its updates
@@ -124,6 +125,7 @@ private:
     void applyServer();
     std::string newId(const char* prefix);
     void expireSessions();
+    void trimJobs();   // m_mtx held: finished jobs within count/memory bounds (S4)
     // connector modules (ai-connector/1): optional dependencies probed at start and every 30 s
     void probeModules(bool force = true);   // false: the background timer, which leaves ready ones alone for 30 s
     void probeModule(const std::string& name, const std::string& jobId);

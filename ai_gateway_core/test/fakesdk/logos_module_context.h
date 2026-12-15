@@ -21,10 +21,12 @@ struct FakePrivateAi {
     int jobPolls = 2;                 // job() says running this many times first
     std::string lastRequest, cancelled;
     std::map<std::string, int> polls;
+    std::string describeRaw, modelsRaw;   // when set: answered as is (oversized / hostile answers)
     void later(StrCb cb, std::string v) { QTimer::singleShot(5, [cb, v] { cb(v); }); }
     std::string off() const { return ""; }
     void describeAsync(StrCb cb) {
         if (!installed) return later(cb, off());
+        if (!describeRaw.empty()) return later(cb, describeRaw);
         if (badTypes) return later(cb, R"({"ok":"yes","ready":"yes","name":7,"setup":"x"})");
         nlohmann::json d = {{"ok", true}, {"protocol", "ai-connector/1"}, {"name", name}, {"privacy", privacy}, {"ready", ready},
                             {"setup", ready ? nlohmann::json::array() : nlohmann::json::array({{{"label", "Allow it to pay"}, {"help", "Open the wallet"}}})},
@@ -33,6 +35,7 @@ struct FakePrivateAi {
     }
     void modelsAsync(StrCb cb) {
         if (!installed) return later(cb, off());
+        if (!modelsRaw.empty()) return later(cb, modelsRaw);
         later(cb, nlohmann::json({{"ok", true}, {"models", {{{"id", "qwen/x"}, {"name", "qwen/x"}, {"privacy", "tee-e2ee"}, {"tools", false}, {"price", {{"in", 6}, {"out", 36}}}, {"via", {"Node A", "Node B"}}}}}}).dump());
     }
     void chatAsync(const std::string& req, StrCb cb) {

@@ -91,3 +91,24 @@ code run from the event loop an Unknown caller, as the real one does, which is h
 | AG-R4-L5 | Local endpoint, connection flood: before choosing whom to push out, what waiting connections sent is read (a client whose headers arrived passes the checks and stops waiting); the oldest connection that has sent nothing goes first, and one that has started sending is pushed out only after 0.5 s. Tested: 30/30 requests of the token holder answered under a 4-thread connection flood. |
 | nit | A chunked request body gets 411 "send a Content-Length" instead of "the body isn't JSON". |
 | also | A busy refusal on the local endpoint is HTTP 429 (was 400). |
+
+## Round 3 audit leftovers and the 0.2.8 diff review (core 0.2.9 / view 0.4.5)
+
+Auditor's round-3 report (`audit-f05ec32`) was written against 0.2.6; S1 (session ownership) and S2
+(an untrusted data directory still used) were already fixed by AG-R3-1/AG-R4-L1 and AG-R3-7.
+
+| Finding | Decision |
+|---|---|
+| S3 | `m_server` / `m_serverError` change only under the lock; a server is taken out under the lock and deleted after it is released (its teardown aborts sockets), on the module thread only. `serverInfo()` always sees a consistent state. |
+| S4 | Finished answers are kept for an hour at most and within bounds, oldest first: 200 in all, 50 per app, 64 MB. Sessions the view opens for an app's intent count against that app's cap of 5 (only the view's own are exempt). |
+| S5 (view) | The connector editor starts from the saved connector's address and tier, not the preset's: saving after changing only the key moves nothing, lowers no declared tier and keeps the key. |
+| S6 | `setSettings()` checks every field into a copy; nothing changes unless all of them are valid. |
+| S7 | A connector module's answer is bounded before it is parsed (job 9 MB, models 4 MB, the rest 256 KB); its name (100), note (2000), setup steps (8, each field bounded), stats/enclave (4 KB or dropped), and per model the name (200), unit (32) and price (a number or ≤ 32 characters) are bounded; `tools` / `jsonSchema` must be booleans; unknown model fields are dropped. |
+| S8 | An API key with a line break or another control character is refused (it goes into an HTTP header); spaces around a pasted key are trimmed; such a key in `connectors.json` is not loaded. README status updated. |
+| diff-1 | Local endpoint flood (regression in 0.2.8): a flood sending one byte per connection made every slot look "young and sending", and the user's newcomer was refused. Now the waiting connections' data is read first, the newcomer always gets a slot, and the oldest connection still waiting goes. Tested with both floods (silent, one byte): 30/30. |
+| diff-2 | History trim (regression in 0.2.8): cutting only before a user turn wiped an agent loop's history (one user turn, then tool rounds) and sent a lone tool result. Now a cut may fall before any message that isn't a tool result, the newest exchange always stays, and a call is never separated from its results; the same rule decides what is kept and what is sent. |
+| also | `prompt_cache_key` (sent by some clients by default) is dropped quietly instead of refused. |
+
+Accepted limit (S8): an intent's `requesterName` is what the requesting app declares. Another app can make
+its intents show under that name in Apps & usage (attribution only): it gets no other app's session id,
+and direct calls are counted under the module name the runtime reports.

@@ -4,6 +4,14 @@
 #include <fstream>
 #include "logos_caller.h"
 #include "ai_gateway_core_impl.h"
+#include <QTcpServer>
+struct AigwTest {
+    static size_t finished(AiGatewayCoreImpl& c, const std::string& app = "");
+    static size_t finishedBytes(AiGatewayCoreImpl& c);
+    static bool has(AiGatewayCoreImpl& c, const std::string& id);
+    static std::string addFinished(AiGatewayCoreImpl& c, const std::string& app, size_t bytes, long long agoMs);
+    static bool serverRunning(AiGatewayCoreImpl& c);
+};
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -549,7 +557,7 @@ int main(int argc, char** argv) {
         pump(300);
         // AG-R2-8: an app doesn't learn where the keys are
         as(logos::CallerKind::Module, "some_app");
-        CHECK(!J(core.about()).contains("dataDir") && J(core.about()).value("version", "") == "0.2.8", "AG-R2-8: about() gives an app the version, not the data directory");
+        CHECK(!J(core.about()).contains("dataDir") && J(core.about()).value("version", "") == "0.2.9", "AG-R2-8: about() gives an app the version, not the data directory");
         view();
         CHECK(J(core.about()).contains("dataDir"), "the view still sees it");
     }
@@ -782,6 +790,9 @@ int main(int argc, char** argv) {
         // L5: a flood of token-less connections doesn't push out the token holder's requests
         const std::string fl = offThread("python3 " + dir + "/flood.py 18822 " + tok + " 30");
         CHECK(fl.find("ok=30 fail=0") != std::string::npos, "AG-R4-L5: under a connection flood every request of the token holder is answered: " + fl);
+        // a flood that sends one byte per connection ("started sending") must not lock the token holder out
+        const std::string fb = offThread("python3 " + dir + "/flood_byte.py 18822 " + tok + " 30");
+        CHECK(fb.find("ok=30 fail=0") != std::string::npos, "0.2.8 diff review: under a one-byte-per-connection flood every request of the token holder is answered: " + fb);
         core.setSettings(R"({"server":{"enabled":false}})");
         pump(300);
 
@@ -820,8 +831,29 @@ int main(int argc, char** argv) {
         sent = lines().back();
         std::string firstRole;
         for (auto& m : sent["messages"]) if (m.value("role", "") != "system") { firstRole = m.value("role", ""); break; }
-        CHECK(firstRole == "user", "AG-R4-L3: the history sent starts at an exchange's user turn, never at a tool result or a cut answer (" + firstRole + ")");
+        CHECK(!firstRole.empty() && firstRole != "tool", "AG-R4-L3: the history sent never starts at a tool result (" + firstRole + ")");
         core.closeSession(tsid);
+
+        // an agent loop (one user turn, then rounds of tool calls) with a small history: the trim keeps the
+        // latest call, so the tool results the app sends next always follow it (0.2.8 diff review)
+        json ag = J(core.openSession("", json({{"title", "agent"}, {"model", m1}}).dump()));
+        const std::string agid = ag.value("sessionId", "");
+        auto agTurn = [&](const json& t) { json r = J(core.sessionChat(agid, t.dump())); finished(r); pump(100); return r; };
+        agTurn(json({{"message", "go"}, {"tools", tools}, {"historyChars", 300}}));
+        bool loopOk = true; std::string why;
+        for (int round = 0; round < 3; round++) {
+            json r = agTurn(json({{"messages", json::array({json({{"role", "tool"}, {"tool_call_id", "c1"}, {"content", std::string(200, 'r')}})})}, {"tools", tools}, {"historyChars", 300}}));
+            if (!r.value("ok", false)) { loopOk = false; why = "round " + std::to_string(round) + " refused: " + r.dump(); break; }
+            json sm = lines().back()["messages"];
+            json ns = json::array(); for (auto& m : sm) if (m.value("role", "") != "system") ns.push_back(m);
+            // the tool result just sent must follow an assistant message that called tools
+            const size_t n = ns.size();
+            if (n < 2 || ns[n - 1].value("role", "") != "tool" || ns[n - 2].value("role", "") != "assistant" || !ns[n - 2].contains("tool_calls") || ns[0].value("role", "") == "tool") {
+                loopOk = false; why = "round " + std::to_string(round) + ": " + ns.dump().substr(0, 300); break;
+            }
+        }
+        CHECK(loopOk, "0.2.8 diff review: an agent loop with historyChars 300 always sends the latest tool call before its results " + why);
+        core.closeSession(agid);
 
         // L2: an Ollama connector whose /api/tags isn't Ollama's keeps its models standard
         view();
@@ -853,6 +885,98 @@ int main(int argc, char** argv) {
         core.removeConnector(cid);
         cap.kill(); cap.waitForFinished();
         pump(500);
+    }
+
+    std::printf("audit round 3 leftovers (S3-S8):\n");
+    {
+        auto& who = logos::fakeCaller();
+        auto as = [&](logos::CallerKind k, const std::string& n) { who.kind = k; who.name = n; };
+        auto view = [&] { as(logos::CallerKind::Module, "ai_gateway_backend"); };
+        view();
+
+        // S6: a refused setSettings changes nothing
+        const std::string floorBefore = J(core.settings()).value("minPrivacy", "");
+        json bad = J(core.setSettings(R"({"minPrivacy":"tee","pinnedModels":["x/y"],"server":{"port":80}})"));
+        json after = J(core.settings());
+        CHECK(!bad.value("ok", true) && after.value("minPrivacy", "") == floorBefore && !(after.contains("pinnedModels") && after["pinnedModels"].size() == 1 && after["pinnedModels"][0] == "x/y"),
+              "S6: a setSettings refused for a later field leaves the earlier ones unchanged (floor " + after.value("minPrivacy", std::string()) + ")");
+
+        // S8: a key with a line break could add headers: refused, nothing saved; spaces around a key are dropped
+        const size_t nConn = J(core.connectors()).size();
+        json kr = J(core.saveConnector(json({{"preset", "custom"}, {"baseUrl", "http://127.0.0.1:18765/v1"}, {"apiKey", "sekret\r\nX-Evil: 1"}}).dump()));
+        CHECK(!kr.value("ok", true) && J(core.connectors()).size() == nConn, "S8: an API key with CR/LF is refused and no connector is left behind");
+        json ks = J(core.saveConnector(json({{"preset", "custom"}, {"baseUrl", "http://127.0.0.1:18765/v1"}, {"apiKey", "  sekret \n"}}).dump()));
+        const std::string ksid = ks.value("id", "");
+        CHECK(ks.value("ok", false) && waitUntil([&] { for (auto& m : J(core.models())) if (m.value("connector", "") == ksid) return true; return false; }, 5000),
+              "S8: a pasted key with spaces/newline around it is trimmed and works");
+        core.removeConnector(ksid);
+
+        // S4: finished jobs are bounded per app, in total, in memory, and by age
+        for (int i = 0; i < 60; i++) AigwTest::addFinished(core, "hog", 10, 0);
+        CHECK(AigwTest::finished(core, "hog") == 50, "S4: one app keeps at most 50 finished answers (" + std::to_string(AigwTest::finished(core, "hog")) + ")");
+        const std::string old = AigwTest::addFinished(core, "aged", 10, 2 * 3600 * 1000LL);
+        CHECK(!AigwTest::has(core, old), "S4: a finished answer older than an hour goes");
+        for (int a = 0; a < 6; a++) for (int i = 0; i < 40; i++) AigwTest::addFinished(core, "app" + std::to_string(a), 10, 0);
+        CHECK(AigwTest::finished(core) <= 200, "S4: at most 200 finished answers in all (" + std::to_string(AigwTest::finished(core)) + ")");
+        for (int i = 0; i < 10; i++) AigwTest::addFinished(core, "big" + std::to_string(i), 8u << 20, 0);
+        CHECK(AigwTest::finishedBytes(core) <= (64u << 20), "S4: finished answers hold at most 64 MB (" + std::to_string(AigwTest::finishedBytes(core) >> 20) + " MB)");
+        const std::string fresh = AigwTest::addFinished(core, "late", 10, 0);
+        CHECK(AigwTest::has(core, fresh), "S4: the newest answer stays (the oldest go first)");
+
+        // S4 / AG-R2-4: sessions the view opens for an app's intent count against that app's cap
+        auto& pa = core.modules().private_ai_core;
+        pa.installed = true; pa.ready = true; pa.fail = false; pa.jobPolls = 0; pa.polls.clear(); pa.describeRaw.clear(); pa.modelsRaw.clear();
+        core.saveConnector(R"({"id":"private_ai_core","enabled":true})");
+        core.refreshModels();
+        waitUntil([&] { for (auto& m : J(core.models())) if (m.value("connector", "") == "private_ai_core") return true; return false; }, 3000);
+        std::vector<std::string> isids;
+        int okN = 0;
+        for (int k = 0; k < 6; k++) {
+            json so = J(core.openSession("intentapp", R"({"title":"t","model":"private_ai_core/qwen/x"})"));
+            if (so.value("ok", false)) { okN++; isids.push_back(so.value("sessionId", "")); }
+        }
+        CHECK(okN == 5, "S4: the view can open at most 5 sessions for one requesting app (" + std::to_string(okN) + ")");
+        for (auto& id : isids) core.closeSession(id);
+
+        // S7: what a connector module answers is bounded
+        auto modConn = [&] { for (auto& c : J(core.connectors())) if (c.value("id", "") == "private_ai_core") return c; return json::object(); };
+        json setup = json::array();
+        for (int i = 0; i < 20; i++) setup.push_back({{"label", std::string(300, 'L')}, {"help", std::string(2500, 'h')}, {"value", std::string(4500, 'v')}, {"junk", 1}});
+        pa.describeRaw = json({{"ok", true}, {"name", std::string(5000, 'N')}, {"privacy", "standard"}, {"ready", true}, {"note", std::string(10000, 'n')},
+                                {"setup", setup}, {"stats", {{"blob", std::string(10000, 's')}}}}).dump();
+        pa.modelsRaw = json({{"ok", true}, {"models", {{{"id", "big"}, {"name", std::string(1000, 'm')}, {"price", std::string(100, 'p')}, {"unit", std::string(100, 'u')}, {"tools", "yes"}, {"extra", std::string(1000, 'e')}}}}}).dump();
+        core.refreshModels();
+        CHECK(waitUntil([&] { return modConn().value("name", "").size() == 100; }, 3000), "S7: a module's name is cut to 100 characters (" + std::to_string(modConn().value("name", "").size()) + ") " + modConn().dump().substr(0, 300));
+        json mc = modConn();
+        bool setupOk = mc.contains("setup") && mc["setup"].size() == 8;
+        if (setupOk) for (auto& st : mc["setup"]) if (st.value("label", "").size() > 200 || st.value("help", "").size() > 2000 || st.value("value", "").size() > 4000 || st.contains("junk")) setupOk = false;
+        CHECK(mc.value("note", "").size() == 2000 && setupOk && !mc.contains("stats"), "S7: note, setup steps (8 at most, each field bounded) and an oversized stats are bounded or dropped");
+        json bm;
+        waitUntil([&] { for (auto& m : J(core.models())) if (m.value("id", "") == "private_ai_core/big") { bm = m; return true; } return false; }, 3000);
+        CHECK(!bm.is_null() && bm.value("name", "").size() == 200 && !bm.contains("price") && bm.value("unit", "").size() == 32 && bm["tools"].is_null() && !bm.contains("extra"),
+              "S7: a model's name/unit are bounded, a non-number/long price and unknown fields are dropped, tools must be a boolean " + bm.dump().substr(0, 200));
+        pa.describeRaw = "{\"ok\":true,\"name\":\"" + std::string(300 * 1024, 'x') + "\"}";
+        pump(500);   // the last probe's model call has answered: a new probe isn't skipped as "one at a time"
+        core.refreshModels();
+        CHECK(waitUntil([&] { return !modConn().contains("id") || modConn().value("name", "").size() < 100; }, 3000), "S7: an answer over 256 KB is refused before it is parsed");
+        pa.describeRaw.clear(); pa.modelsRaw.clear(); pa.installed = false;
+        core.saveConnector(R"({"id":"private_ai_core","enabled":false})");
+        core.refreshModels();
+        pump(300);
+
+        // S3: the endpoint's state as serverInfo() reports it follows every start, failure and stop
+        QTcpServer squat;
+        squat.listen(QHostAddress::LocalHost, 0);
+        const int busyPort = squat.serverPort();
+        core.setSettings(json({{"server", {{"enabled", true}, {"port", busyPort}}}}).dump());
+        CHECK(waitUntil([&] { return J(core.serverInfo()).value("error", "") != ""; }, 3000) && !J(core.serverInfo()).value("running", true) && !AigwTest::serverRunning(core),
+              "S3: a port that is taken: not running, with the error");
+        core.setSettings(R"({"server":{"enabled":true,"port":18767}})");
+        CHECK(waitUntil([&] { json si = J(core.serverInfo()); return si.value("running", false) && si.value("error", "x").empty(); }, 3000), "S3: moved to a free port: running, the error cleared");
+        for (int i = 0; i < 10; i++) { core.setSettings(i % 2 ? R"({"server":{"enabled":true,"port":18767}})" : R"({"server":{"enabled":false}})"); pump(20); }
+        core.setSettings(R"({"server":{"enabled":false}})");
+        CHECK(waitUntil([&] { return !J(core.serverInfo()).value("running", true); }, 3000) && J(core.serverInfo()).value("error", "x").empty(), "S3: stopped (after quick on/off toggles): not running, no error");
+        squat.close();
     }
 
     std::printf("saved chats (the view's history):\n");
