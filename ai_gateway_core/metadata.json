@@ -1,13 +1,17 @@
 {
  "name": "ai_gateway_core",
  "display_name": "AI Gateway (core)",
- "version": "0.2.0",
+ "version": "0.2.1",
  "type": "core",
  "interface": "universal",
  "category": "productivity",
  "description": "AI Gateway core: one OpenAI-compatible way in to AI for every Logos app. Connectors to local runtimes (Ollama, llama.cpp, LM Studio) and private or decentralised providers (Routstr paid with Cashu e-cash, Venice, NEAR AI, Nillion nilAI, Morpheus, AkashML, any OpenAI-compatible endpoint), routing that never goes below the privacy a caller asks for, streaming jobs, per-app usage, keys in a private file, and an optional local OpenAI endpoint on 127.0.0.1.",
  "main": "ai_gateway_core_plugin",
  "dependencies": [],
+ "optional_dependencies": [
+  "routstr_core",
+  "private_ai_core"
+ ],
  "nix": {
   "packages": {
    "build": [],

@@ -511,7 +511,18 @@ Item {
                                 }
                                 Text { textFormat: Text.PlainText; visible: modelData.preset === "module" && !!modelData.stats && (modelData.stats.requests || 0) > 0; color: root.cSec; font.pixelSize: 12
                                        text: { var st = modelData.stats || {}; return (st.requests || 0) + " answers, " + (st.spent || 0) + " " + (st.unit || "") + " spent" + (st.left !== undefined && st.left !== null ? ", " + st.left + " left this week" : "") + ((st.overcharged || 0) > 0 ? ", OVERCHARGED " + st.overcharged : "") } }
-                                Text { textFormat: Text.PlainText; color: modelData.error ? root.cBad : root.cGood; font.pixelSize: 12
+                                // a connector module that waits (for the user in Cashu Wallet, or for the module to start):
+                                // say so, and that it is being rechecked, instead of an error
+                                RowLayout {
+                                    readonly property bool waiting: modelData.preset === "module" && !modelData.ready
+                                    visible: waiting
+                                    Layout.fillWidth: true; spacing: 8
+                                    LogosSpinner { running: parent.visible; Layout.preferredWidth: 14; Layout.preferredHeight: 14 }
+                                    Text { textFormat: Text.PlainText; color: root.cSec; font.pixelSize: 12; wrapMode: Text.Wrap; Layout.fillWidth: true
+                                           text: "Waiting" + ((modelData.setup || []).length ? " for: " + modelData.setup[0].label : "") + ". Checking again every few seconds; nothing to press here." }
+                                }
+                                Text { textFormat: Text.PlainText; visible: !(modelData.preset === "module" && !modelData.ready)
+                                       color: modelData.error ? root.cBad : root.cGood; font.pixelSize: 12
                                        text: modelData.error ? modelData.error : (modelData.models + " models available") }
                                 Text { textFormat: Text.PlainText; visible: !!modelData.balance; color: root.cSec; font.pixelSize: 12
                                        text: { var b = modelData.balance || {}; var o = []; for (var k in b) o.push(k.replace("x-venice-balance-", "") + " " + b[k]); return "Balance: " + o.join(", ") } }

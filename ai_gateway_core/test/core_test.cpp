@@ -379,7 +379,7 @@ int main(int argc, char** argv) {
         core.refreshModels();
         CHECK(waitUntil([&] { return J(core.models()).size() == before; }, 3000), "routstr_core: uninstalled, its models go");
         auto conn = [&](const std::string& id) { for (auto& c : J(core.connectors())) if (c.value("id", "") == id) return c; return json(); };
-        CHECK(waitUntil([&] { json c = conn("routstr_core"); return !c.is_null() && c.value("error", "").find("not installed") == 0; }, 3000), "added but not installed: the card says to install it");
+        CHECK(waitUntil([&] { json c = conn("routstr_core"); return !c.is_null() && c.value("error", "").find("not running") == 0; }, 3000), "added but not running: the card says how to start it");
         CHECK(conn("routstr_core").value("removable", false), "a connector added from a preset can be removed");
         CHECK(J(core.removeConnector("routstr_core")).value("ok", false) && conn("routstr_core").is_null(), "removing it stops using the module");
         CHECK(!J(core.removeConnector("private_ai_core")).value("ok", true), "an auto-detected module can't be removed here");

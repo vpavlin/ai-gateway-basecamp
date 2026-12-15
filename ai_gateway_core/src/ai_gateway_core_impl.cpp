@@ -168,7 +168,8 @@ constexpr int kMaxJobMs = 15 * 60 * 1000;         // a whole answer
 constexpr size_t kMaxRequestBytes = 4u << 20;     // what an app may send in one chat (AIGW-13)
 constexpr size_t kMaxTurnBytes = 1u << 20;        // one session turn
 constexpr size_t kMaxInstructionChars = 8000;     // the user's own instructions, each
-constexpr int kModuleProbeMs = 30000;
+constexpr int kModuleProbeMs = 30000;      // a ready connector module
+constexpr int kModuleWaitProbeMs = 5000;   // one that isn't ready yet (waiting for the wallet, starting up)
 // Connector modules (ai-connector/1) are called by name at run time, not built in: a module the user
 // adds from a preset ("module" field, e.g. Routstr), plus these, shown only when installed.
 const char* const kAutoModules[] = {"private_ai_core"};
@@ -295,8 +296,8 @@ void AiGatewayCoreImpl::onContextReady() {
     // connector modules: after a moment (the host refuses calls from inside this hook), then every 30 s
     QTimer::singleShot(1500, m_anchor, [this] { probeModules(); });
     auto* t = new QTimer(m_anchor);
-    QObject::connect(t, &QTimer::timeout, m_anchor, [this] { probeModules(); });
-    t->start(kModuleProbeMs);
+    QObject::connect(t, &QTimer::timeout, m_anchor, [this] { probeModules(false); });
+    t->start(kModuleWaitProbeMs);   // fast while a connector waits for something; probeModules() slows ready ones down
 }
 void AiGatewayCoreImpl::ensureNet() {
     if (m_anchor) return;
@@ -1211,9 +1212,18 @@ json AiGatewayCoreImpl::presetForModule(const std::string& name) const {
     for (const auto& p : m_presets) if (jstr(p, "module") == name) return p;
     return json();
 }
-void AiGatewayCoreImpl::probeModules() {
+void AiGatewayCoreImpl::probeModules(bool force) {
     std::vector<std::string> names;
-    { std::lock_guard<std::recursive_mutex> lk(m_mtx); names = wantedModules(); }
+    {
+        std::lock_guard<std::recursive_mutex> lk(m_mtx);
+        const long long now = nowMs();
+        for (const auto& name : wantedModules()) {
+            const bool ready = m_moduleConnectors.contains(name) && jtrue(m_moduleConnectors[name], "ready");
+            if (!force && ready && now - m_lastProbe[name] < kModuleProbeMs) continue;
+            m_lastProbe[name] = now;
+            names.push_back(name);
+        }
+    }
     for (const auto& name : names) probeModule(name, "");
 }
 void AiGatewayCoreImpl::probeModule(const std::string& name, const std::string& jobId) {
@@ -1243,8 +1253,8 @@ void AiGatewayCoreImpl::probeModule(const std::string& name, const std::string& 
                 if (userAddedModule(name) && !p.is_null()) {
                     m_moduleConnectors[name] = json({{"id", name}, {"preset", "module"}, {"fromPreset", jstr(p, "id")}, {"module", name}, {"name", jstr(p, "name", name)},
                         {"privacy", jstr(p, "privacy", "standard")}, {"ready", false}, {"enabled", true}, {"baseUrl", ""}, {"removable", true},
-                        {"setup", json::array({json({{"label", "Install it"}, {"help", "Install " + jstr(p, "name", name) + " (" + name + ") and Cashu Wallet in Basecamp's package manager. This card updates by itself once it runs."}})})}});
-                    m_modelErrors[name] = "not installed: " + name;
+                        {"setup", json::array({json({{"label", "Start it"}, {"help", jstr(p, "name", name) + " (" + name + ") isn't running. Not installed yet? Install " + jstr(p, "name", name) + " and Cashu Wallet in Basecamp's package manager. Installed already? Restart Basecamp, or load " + name + " in the package manager. This card follows within a few seconds."}})})}});
+                    m_modelErrors[name] = "not running: " + name;
                     had = true;
                 }
             }
