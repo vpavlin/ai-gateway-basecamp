@@ -1300,6 +1300,12 @@ void AiGatewayCoreImpl::probeModule(const std::string& name, const std::string& 
                                   {"contextTokens", json()}};
                         if (m.contains("price")) e["price"] = m["price"];
                         if (m.contains("unit")) e["unit"] = m["unit"];
+                        // where the connector would send it (Routstr: the nodes offering this model, likeliest first)
+                        if (m.contains("via") && m["via"].is_array()) {
+                            json via = json::array();
+                            for (const auto& v : m["via"]) if (v.is_string() && via.size() < 4) via.push_back(v.get<std::string>().substr(0, 64));
+                            if (!via.empty()) e["via"] = via;
+                        }
                         list.push_back(e);
                     }
                     n = list.size();
@@ -1360,6 +1366,8 @@ void AiGatewayCoreImpl::pollModuleJob(std::shared_ptr<Job> j) {
                 // what the connector paid, for the user (e.g. {cost, fair, overcharged} in credits)
                 json paid = json::object();
                 for (const char* k : {"cost", "fair", "overcharged"}) if (res.contains(k)) paid[k] = res[k];
+                // which of the connector's nodes answered (Routstr picks among several)
+                if (!jstr(res, "node").empty()) paid["node"] = jstr(res, "node").substr(0, 64);
                 if (!paid.empty()) j->result = paid;
                 if (j->text.size() > kMaxAnswerText) { j->text.resize(kMaxAnswerText); finishJob(j, "error", "the answer is too large"); return; }
             }

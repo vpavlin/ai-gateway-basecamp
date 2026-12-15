@@ -33,7 +33,7 @@ struct FakePrivateAi {
     }
     void modelsAsync(StrCb cb) {
         if (!installed) return later(cb, off());
-        later(cb, nlohmann::json({{"ok", true}, {"models", {{{"id", "qwen/x"}, {"name", "qwen/x"}, {"privacy", "tee-e2ee"}, {"tools", false}, {"price", {{"in", 6}, {"out", 36}}}}}}}).dump());
+        later(cb, nlohmann::json({{"ok", true}, {"models", {{{"id", "qwen/x"}, {"name", "qwen/x"}, {"privacy", "tee-e2ee"}, {"tools", false}, {"price", {{"in", 6}, {"out", 36}}}, {"via", {"Node A", "Node B"}}}}}}).dump());
     }
     void chatAsync(const std::string& req, StrCb cb) {
         if (!installed) return later(cb, off());
@@ -46,7 +46,7 @@ struct FakePrivateAi {
         const auto q = nlohmann::json::parse(lastRequest);
         nlohmann::json resp = {{"choices", {{{"index", 0}, {"message", {{"role", "assistant"}, {"content", "sealed: " + q["messages"].back()["content"].get<std::string>()}}}, {"finish_reason", "stop"}}}},
                                {"usage", {{"prompt_tokens", 10}, {"completion_tokens", 4}, {"total_tokens", 14}}}};
-        later(cb, nlohmann::json({{"ok", true}, {"state", "done"}, {"result", {{"response", resp}, {"cost", 2}, {"fair", 2}, {"overcharged", 0}}}}).dump());
+        later(cb, nlohmann::json({{"ok", true}, {"state", "done"}, {"result", {{"response", resp}, {"cost", 2}, {"fair", 2}, {"overcharged", 0}, {"node", "Node A"}}}}).dump());
     }
     void cancelAsync(const std::string& id, StrCb cb) { cancelled = id; later(cb, R"({"ok":true})"); }
 };

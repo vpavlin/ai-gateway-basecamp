@@ -168,6 +168,11 @@ Item {
     }
     // speed of one answer: time to first token, tokens per second, total time
     function secs(ms) { ms = Number(ms || 0); return ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(ms < 10000 ? 1 : 0) + " s" }
+    // a model's name as the picker shows it (its id when unknown)
+    function modelLabel(id) {
+        for (var i = 0; i < modelList.length; i++) if (modelList[i].id === id) return modelList[i].name || id
+        return id || ""
+    }
     function speedText(st) {
         if (!st) return ""
         var o = []
@@ -269,7 +274,11 @@ Item {
             if (u.delta) chatPartial += u.delta
             if (u.state && u.state !== "running") {
                 var msgs = chatMessages.slice()
-                if (u.state === "done") msgs.push({ role: "assistant", content: u.text || chatPartial, model: u.model, privacy: u.privacy, stats: u.stats || null })
+                if (u.state === "done") {
+                    var st = u.stats ? JSON.parse(JSON.stringify(u.stats)) : null
+                    if (u.result && u.result.node) { st = st || {}; st.via = String(u.result.node) }
+                    msgs.push({ role: "assistant", content: u.text || chatPartial, model: root.modelLabel(u.model), privacy: u.privacy, stats: st })
+                }
                 else msgs.push({ role: "error", content: u.state === "cancelled" ? "Stopped." : (u.error || "failed") })
                 chatMessages = msgs; chatJob = ""; chatPartial = ""
                 saveChat()
@@ -297,7 +306,7 @@ Item {
             var v = parse(r); if (!v || !v.ok) return
             if (id !== chatJob && id !== intentJob) return
             var known = id === chatJob ? chatPartial : intentAnswer
-            var u = { state: v.state, text: v.text, model: v.model, connector: v.connector, privacy: v.privacy, error: v.error, usage: v.usage, stats: v.stats }
+            var u = { state: v.state, text: v.text, model: v.model, connector: v.connector, privacy: v.privacy, error: v.error, usage: v.usage, stats: v.stats, result: v.result }
             if (v.state === "running" && v.text && v.text.length > known.length) u.delta = v.text.substring(known.length)
             if (v.state === "running" && !u.delta) return
             onJobUpdate(id, u)
@@ -529,7 +538,7 @@ Item {
                             color: m.role === "user" ? root.cRaised : m.role === "error" ? Theme.colors.getColor(root.cBad, 0.15) : root.cSurface
                             height: body.implicitHeight + meta.implicitHeight + 24 + (retryBtn.visible ? retryBtn.implicitHeight + 8 : 0)
                             Text { textFormat: Text.PlainText; id: meta; x: 12; y: 8; color: root.cTert; font.pixelSize: 11
-                                   text: m.role === "user" ? "You" : m.role === "error" ? "Error" : ("AI" + (m.model ? "  ·  " + m.model : "") + (m.privacy ? "  ·  " + (root.tierNames[m.privacy] || m.privacy) : "") + root.speedText(m.stats)) }
+                                   text: m.role === "user" ? "You" : m.role === "error" ? "Error" : ("AI" + (m.model ? "  ·  " + m.model : "") + (m.privacy ? "  ·  " + (root.tierNames[m.privacy] || m.privacy) : "") + (m.stats && m.stats.via ? "  ·  via " + m.stats.via : "") + root.speedText(m.stats)) }
                             TextEdit { id: body; x: 12; y: meta.y + meta.implicitHeight + 4; width: parent.width - 24; readOnly: true; selectByMouse: true
                                        wrapMode: TextEdit.Wrap; color: root.cText; font.pixelSize: 14; text: m.content }
                             Btn { id: retryBtn; visible: m.role === "error" && index > 0 && index === root.chatMessages.length - 1 && root.chatMessages[index - 1].role === "user"
@@ -966,7 +975,14 @@ Item {
     // The star pins/unpins (persisted by the core as settings.pinnedModels).
     component ModelPicker: Rectangle {
         id: mp
-        property var models: []            // [{id, name, connectorName, privacy}]
+        property var models: []            // [{id, name, connectorName, privacy, via}]
+        // who answers: the connector, and for a market such as Routstr the nodes that offer the model
+        function provider(m) {
+            if (!m) return ""
+            var c = m.connectorName || ""
+            if (m.via && m.via.length) return c.replace(/\s*\([^)]*\)$/, "") + " · " + m.via.join(", ")
+            return c
+        }
         property var pinned: []            // [model id]
         property string current: ""
         property string noneLabel: ""      // if set, an extra first row that picks ""
@@ -978,7 +994,7 @@ Item {
         function find(id) { for (var i = 0; i < models.length; i++) if (models[i].id === id) return models[i]; return null }
         function rows(q) {
             q = (q || "").toLowerCase().trim()
-            var match = function (m) { return !q || (m.name + " " + m.id + " " + m.connectorName + " " + tierName(m.privacy)).toLowerCase().indexOf(q) >= 0 }
+            var match = function (m) { return !q || (m.name + " " + m.id + " " + provider(m) + " " + tierName(m.privacy)).toLowerCase().indexOf(q) >= 0 }
             var pins = [], rest = [], out = []
             for (var i = 0; i < pinned.length; i++) { var p = find(pinned[i]); if (p && match(p)) pins.push(p) }
             for (var j = 0; j < models.length; j++) if (pinned.indexOf(models[j].id) < 0 && match(models[j])) rest.push(models[j])
@@ -996,7 +1012,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter; x: 10; spacing: 8; width: parent.width - 40; clip: true
             Rectangle { visible: !!mp.cur; anchors.verticalCenter: parent.verticalCenter; width: 8; height: 8; radius: 4; color: mp.tierColor(mp.cur ? mp.cur.privacy : "") }
             Text { textFormat: Text.PlainText; anchors.verticalCenter: parent.verticalCenter; color: mp.cur || mp.noneLabel ? Theme.palette.text : Theme.palette.textTertiary; font.pixelSize: 13; elide: Text.ElideRight; width: parent.width - 16
-                   text: mp.cur ? mp.cur.name + "   " + mp.cur.connectorName + " · " + mp.tierName(mp.cur.privacy) : (mp.noneLabel || (mp.models.length ? "Choose a model" : "No models")) }
+                   text: mp.cur ? mp.cur.name + "   " + mp.provider(mp.cur) + " · " + mp.tierName(mp.cur.privacy) : (mp.noneLabel || (mp.models.length ? "Choose a model" : "No models")) }
         }
         Text { textFormat: Text.PlainText; anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter; text: "▾"; color: Theme.palette.textSecondary }
         MouseArea { id: pma; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
@@ -1033,7 +1049,7 @@ Item {
                             Column {
                                 x: 26; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 26 - 40
                                 Text { textFormat: Text.PlainText; text: r.none ? mp.noneLabel : (r.name || ""); color: Theme.palette.text; font.pixelSize: 13; elide: Text.ElideRight; width: parent.width }
-                                Text { textFormat: Text.PlainText; visible: !r.none; text: (r.connectorName || "") + " · " + mp.tierName(r.privacy) + (mp.speeds[r.id] !== undefined ? " · ≈ " + mp.speeds[r.id] + " tok/s" : "") + (r.name !== r.id ? " · " + r.id : ""); color: Theme.palette.textTertiary; font.pixelSize: 11; elide: Text.ElideRight; width: parent.width }
+                                Text { textFormat: Text.PlainText; visible: !r.none; text: mp.provider(r) + " · " + mp.tierName(r.privacy) + (mp.speeds[r.id] !== undefined ? " · ≈ " + mp.speeds[r.id] + " tok/s" : "") + (r.model && r.name !== r.model ? " · " + r.model : (!r.model && r.name !== r.id ? " · " + r.id : "")); color: Theme.palette.textTertiary; font.pixelSize: 11; elide: Text.ElideRight; width: parent.width }
                             }
                             Text { textFormat: Text.PlainText;
                                 visible: !r.none; anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter

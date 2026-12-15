@@ -375,6 +375,8 @@ int main(int argc, char** argv) {
         json c5 = J(core.chat("tester", R"({"model":"routstr_core/qwen/x","messages":[{"role":"user","content":"paid in sats"}]})"));
         const std::string rj = c5.value("jobId", "");
         CHECK(waitUntil([&] { return J(core.job(rj)).value("state", "") != "running"; }, 5000) && J(core.job(rj)).value("text", "") == "sealed: paid in sats", "routstr_core: chat routed to it: " + J(core.job(rj)).dump() + c5.dump());
+        CHECK(rm.contains("via") && rm["via"].size() == 2 && rm["via"][0] == "Node A", "routstr_core: the nodes offering a model are listed: " + rm.dump());
+        CHECK(J(core.job(rj)).contains("result") && J(core.job(rj))["result"].value("node", "") == "Node A", "routstr_core: the node that answered is passed on: " + J(core.job(rj)).dump());
         CHECK(!J(core.chat("tester", R"({"model":"routstr_core/qwen/x","minPrivacy":"tee","messages":[{"role":"user","content":"x"}]})")).value("ok", true), "routstr_core: not used when an app asks for more privacy");
         rs.installed = false;
         core.refreshModels();

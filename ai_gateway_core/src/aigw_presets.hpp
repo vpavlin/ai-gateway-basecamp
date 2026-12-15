@@ -64,7 +64,7 @@ inline const char* kPresets = R"json([
     "privacyNote": "The node and the provider behind it read your prompt; Tor and e-cash hide who asked",
     "blurb": "An open market of AI nodes, paid per answer with Cashu e-cash over Tor. No account and no API key: Cashu Wallet pays each answer within a weekly limit you approve, and the change comes back.",
     "links": { "home": "https://routstr.com", "providers": "https://routstr.com/providers" },
-    "steps": ["Install the Routstr and Cashu Wallet modules (Basecamp \u2192 Package manager).", "Press Add. Cashu Wallet then asks you to allow Routstr to spend: pick a mint where you have sats, and allow it.", "No sats yet? In Cashu Wallet \u2192 Top up, pay a small Lightning invoice. A short answer costs about a sat."]
+    "steps": ["Install Routstr and the Cashu Wallet app (Basecamp \u2192 Package manager).", "Press Add. Cashu Wallet then asks you to allow Routstr to spend: pick a mint where you have sats, and allow it.", "No sats yet? In Cashu Wallet \u2192 Top up, pay a small Lightning invoice. A short answer costs about a sat."]
   },
   {
     "id": "nilai", "experimental": true, "name": "Nillion nilAI", "kind": "private",
