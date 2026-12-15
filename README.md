@@ -51,6 +51,12 @@ Tiers, worst to best: `standard` < `no-retention` < `tee` < `tee-e2ee` < `local`
 - A caller can require a minimum, and the user sets a floor for every app. The gateway never routes
   below either.
 
+**Trust.** Apps may ask for AI (`models`, `chat`, `job`, sessions of their own); changing connectors and
+settings is limited to the AI Gateway app, by module name. The platform doesn't tie a module name to a
+package, and every module runs as the same user and can read the gateway's files, keys included. Install
+only modules you trust (ADR 0003, "Accepted, documented limits"). Per app: at most 5 open sessions and 4
+answers running at once (16 for everyone together).
+
 ## Using it from your app
 
 **From a view (QML): intents.** Declare the intent in your `metadata.json`:

@@ -109,6 +109,7 @@ private:
     json presetFor(const std::string& presetId) const;
     json connectorById(const std::string& id) const;
     std::string tierFor(const json& connector, const json& modelEntry) const;
+    std::string connectorCap(const json& connector) const;
     void fetchModels(const std::string& connectorId, const std::string& jobId);
     void runChat(std::shared_ptr<Job> j, json body);
     void onChunk(std::shared_ptr<Job> j, const std::string& data);

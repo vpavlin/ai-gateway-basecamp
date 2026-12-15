@@ -39,11 +39,24 @@ json chunkObj(const std::string& id, const std::string& model, const json& delta
 }  // namespace
 
 LocalServer::LocalServer(AiGatewayCoreImpl* core, QObject* parent) : m_core(core), m_srv(new QTcpServer(parent)) {}
-LocalServer::~LocalServer() { m_srv->close(); m_srv->deleteLater(); }
+// Every accepted socket and its handlers capture this server: close them all now, before this object
+// goes away, so a connection still open (or still sending) can't call into a freed server (AG-R2-3).
+LocalServer::~LocalServer() {
+    m_srv->close();
+    const auto socks = m_srv->findChildren<QTcpSocket*>();
+    for (QTcpSocket* s : socks) {
+        s->abort();                                          // its disconnected handler cancels a running answer
+        QObject::disconnect(s, nullptr, nullptr, nullptr);   // then nothing of it reaches this server again
+        delete s;
+    }
+    delete m_srv;
+    m_srv = nullptr;
+}
 
 bool LocalServer::start(int port, std::string& error) {
     if (!m_srv->listen(QHostAddress::LocalHost, (quint16)port)) { error = "can't listen on 127.0.0.1:" + std::to_string(port) + " (" + m_srv->errorString().toStdString() + ")"; return false; }
     m_port = port;
+    m_open = 0;
     QObject::connect(m_srv, &QTcpServer::newConnection, m_srv, [this] { accept(); });
     return true;
 }

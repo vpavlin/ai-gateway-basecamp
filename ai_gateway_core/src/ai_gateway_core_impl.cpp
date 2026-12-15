@@ -42,7 +42,7 @@
 using json = nlohmann::json;
 
 namespace {
-const char* kVersion = "0.1.13";
+const char* kVersion = "0.2.6";
 
 long long nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -53,10 +53,15 @@ std::string randomHex(int bytes) {
     for (int i = 0; i < bytes; i++) { std::snprintf(buf, sizeof buf, "%02x", (unsigned)(QRandomGenerator::system()->generate() & 0xff)); out += buf; }
     return out;
 }
+// The data directory holds API keys: it must be ours alone. A directory that exists already is used only
+// when it is a real directory owned by this user; it is then made 0700 (AG-R2-8: a 0777 directory
+// another local user made must not become the key store).
 bool dirWritable(const std::string& d) {
     if (d.empty()) return false;
-    std::string cmd;   // mkdir -p
     for (size_t i = 1; i <= d.size(); i++) if (i == d.size() || d[i] == '/') ::mkdir(d.substr(0, i).c_str(), 0700);
+    struct stat st{};
+    if (::lstat(d.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::getuid()) return false;
+    if ((st.st_mode & 0077) != 0 && ::chmod(d.c_str(), 0700) != 0) return false;
     return ::access(d.c_str(), W_OK) == 0;
 }
 json readJsonFile(const std::string& path, json fallback) {
@@ -169,6 +174,13 @@ constexpr qint64 kMaxAnswerBody = 16LL << 20;     // a chat answer on the wire
 constexpr size_t kMaxAnswerText = 8u << 20;       // the assembled answer
 constexpr size_t kMaxSseLine = 1u << 20;          // one SSE line
 constexpr int kMaxJobMs = 15 * 60 * 1000;         // a whole answer
+// the same limit, lowered by the tests only (a module answer that never ends)
+int maxJobMs() {
+#ifdef AIGW_TESTING
+    if (const char* v = std::getenv("AIGW_TEST_MAX_JOB_MS")) return std::atoi(v);
+#endif
+    return kMaxJobMs;
+}
 constexpr size_t kMaxRequestBytes = 4u << 20;     // what an app may send in one chat (AIGW-13)
 constexpr size_t kMaxTurnBytes = 1u << 20;        // one session turn
 constexpr size_t kMaxInstructionChars = 8000;     // the user's own instructions, each
@@ -183,6 +195,8 @@ bool jtrue(const nlohmann::json& o, const char* k) { return o.is_object() && o.c
 // Who is calling, from the runtime (never from an argument): the user's own AI Gateway view (its
 // backend module) or the user at the command line (logosctl) may change the gateway; every other
 // module is an app that may only ask for AI, for itself.
+// The runtime names the calling MODULE; nothing ties that name to a package, so this keeps out apps that
+// don't impersonate AI Gateway, not a hostile package (AG-R2-2, ADR 0003 "Accepted, documented limits").
 bool viewCaller() {
     const auto& c = logos::currentCaller();
     return c.isModule("ai_gateway_backend") || c.isModule("ai_gateway") || c.isOperator();
@@ -247,7 +261,10 @@ namespace {
 constexpr size_t kSessionMaxMessages = 200;
 constexpr size_t kSessionMaxChars = 400000;   // history kept for the model; the oldest turns go first
 constexpr long long kSessionIdleMs = 12LL * 3600 * 1000;
-constexpr size_t kMaxSessions = 50;
+constexpr size_t kMaxSessions = 50;          // open sessions, all apps together
+constexpr size_t kMaxSessionsPerApp = 5;     // one app's open sessions (the view is exempt)
+constexpr size_t kMaxRunningJobs = 16;       // answers being worked on, all apps together
+constexpr size_t kMaxRunningPerApp = 4;      // one app's (the view is exempt)
 }
 
 AiGatewayCoreImpl::AiGatewayCoreImpl() {
@@ -261,13 +278,14 @@ AiGatewayCoreImpl::~AiGatewayCoreImpl() {
 
 // ── setup ────────────────────────────────────────────────────────────────────────
 void AiGatewayCoreImpl::setupDataDir() {
-    if (const char* ov = std::getenv("AIGW_CORE_DATA")) { m_dataDir = ov; dirWritable(m_dataDir); ::chmod(m_dataDir.c_str(), 0700); return; }
+    if (const char* ov = std::getenv("AIGW_CORE_DATA")) { m_dataDir = ov; dirWritable(m_dataDir); return; }
     const std::string inst = instancePersistencePath();
-    if (!inst.empty() && dirWritable(inst)) { m_dataDir = inst; ::chmod(m_dataDir.c_str(), 0700); return; }
+    if (!inst.empty() && dirWritable(inst)) { m_dataDir = inst; return; }
     const char* home = std::getenv("HOME");
-    m_dataDir = std::string(home && *home ? home : "/tmp") + "/.ai-gateway";
-    dirWritable(m_dataDir);
-    ::chmod(m_dataDir.c_str(), 0700);
+    if (home && *home) { m_dataDir = std::string(home) + "/.ai-gateway"; if (dirWritable(m_dataDir)) return; }
+    // no usable home: a directory of this user's own (by uid), never a shared one
+    m_dataDir = "/tmp/.ai-gateway-" + std::to_string(::getuid());
+    if (!dirWritable(m_dataDir)) fprintf(stderr, "AIGW: no private data directory (%s is not ours); keys won't be saved\n", m_dataDir.c_str());
 }
 void AiGatewayCoreImpl::load() {
     // every field is checked: a damaged or edited file must not crash the core or weaken the floor (AIGW-14)
@@ -347,7 +365,9 @@ std::string AiGatewayCoreImpl::newId(const char* prefix) { ++m_seq; return std::
 // ── presets and connectors ─────────────────────────────────────────────────────────
 std::string AiGatewayCoreImpl::about() {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
-    return json({{"name", "ai_gateway_core"}, {"version", kVersion}, {"dataDir", m_dataDir}}).dump();
+    json a = {{"name", "ai_gateway_core"}, {"version", kVersion}};
+    if (viewCaller()) a["dataDir"] = m_dataDir;   // where the keys are: the user's business, not an app's
+    return a.dump();
 }
 std::string AiGatewayCoreImpl::presets() { return m_presets.dump(); }
 json AiGatewayCoreImpl::presetFor(const std::string& presetId) const {
@@ -441,6 +461,7 @@ std::string AiGatewayCoreImpl::saveConnector(std::string connectorJson) {
         m_connectors.push_back(json({{"id", id}, {"preset", presetId}, {"name", jstr(p, "name")}, {"baseUrl", jstr(p, "baseUrl")}, {"apiKey", ""}, {"enabled", true}}));
         cur = &m_connectors.back();
     }
+    const std::string urlBefore = trimSlash(jstr(*cur, "baseUrl")), tierBefore = jstr(*cur, "privacy");
     if (in.contains("name") && in["name"].is_string() && !in["name"].get<std::string>().empty()) (*cur)["name"] = in["name"].get<std::string>().substr(0, 120);
     const bool newKey = in.contains("apiKey") && in["apiKey"].is_string() && !in["apiKey"].get<std::string>().empty();
     bool keyCleared = false;
@@ -458,6 +479,14 @@ std::string AiGatewayCoreImpl::saveConnector(std::string connectorJson) {
     // a proxy on this computer that verifies the enclave itself can
     if (presetId == "custom" && (jstr(*cur, "privacy") == "tee" || jstr(*cur, "privacy") == "tee-e2ee") && !isLoopbackUrl(jstr(*cur, "baseUrl"))) (*cur)["privacy"] = "standard";
     saveConnectors();
+    // a new address or tier: the old model list (and the tiers in it) is gone until the new address
+    // answers (AG-R2-1)
+    const bool moved = trimSlash(jstr(*cur, "baseUrl")) != urlBefore || jstr(*cur, "privacy") != tierBefore;
+    if (moved) {
+        m_models.erase(id);
+        m_modelErrors[id] = "checking the new address";
+        modelsChanged(modelsJson().dump());
+    }
     post([this, id] { fetchModels(id, ""); });
     json res = {{"ok", true}, {"id", id}};
     if (keyCleared) res["keyCleared"] = true;
@@ -518,13 +547,29 @@ std::string AiGatewayCoreImpl::tierFor(const json& c, const json& m) const {
     if (tier == "local" && !isLoopbackUrl(jstr(c, "baseUrl"))) tier = "standard";
     return tier;
 }
+// The most a connector can be, from what it is NOW (its address, its declared tier): a model list
+// fetched earlier is never trusted beyond it (AG-R2-1).
+std::string AiGatewayCoreImpl::connectorCap(const json& c) const {
+    if (jstr(c, "preset") == "custom") return tierFor(c, json::object());
+    const json p = presetFor(jstr(c, "preset"));
+    const std::string pt = jstr(p, "privacy", "standard");
+    // a local runtime is local only on this computer; moved to another host it is a plain remote
+    if (pt == "local") return isLoopbackUrl(jstr(c, "baseUrl")) ? "local" : "standard";
+    // a remote preset keeps its promises only at its own address, and is never "on this device"
+    if (!atPresetOrigin(jstr(p, "baseUrl"), jstr(c, "baseUrl"))) return "standard";
+    return "tee-e2ee";
+}
 json AiGatewayCoreImpl::modelsJson() {
     json out = json::array();
     for (const auto& c : m_connectors) {
         if (!isEnabled(c)) continue;
         auto it = m_models.find(jstr(c, "id"));
         if (it == m_models.end()) continue;
-        for (const auto& m : it->second) out.push_back(m);
+        const std::string cap = connectorCap(c);
+        for (json m : it->second) {
+            if (m.value("privacyRank", -1) > tierRank(cap)) { m["privacy"] = cap; m["privacyRank"] = tierRank(cap); m["verified"] = cap == "local"; }
+            out.push_back(m);
+        }
     }
     // a connector module's models only once it is ready to answer (set up, paid for)
     for (auto it = m_moduleConnectors.begin(); it != m_moduleConnectors.end(); ++it) {
@@ -570,14 +615,20 @@ void AiGatewayCoreImpl::fetchModels(const std::string& connectorId, const std::s
     rq.setRawHeader("Accept", "application/json");
     QNetworkReply* r = m_net->get(rq);
     auto tooBig = std::make_shared<bool>(false);
+    const std::string askedUrl = trimSlash(jstr(c, "baseUrl")), askedTier = jstr(c, "privacy");
     QObject::connect(r, &QNetworkReply::downloadProgress, m_anchor, [r, tooBig](qint64 got, qint64) { if (got > kMaxModelsBody && !*tooBig) { *tooBig = true; r->abort(); } });
-    QObject::connect(r, &QNetworkReply::finished, m_anchor, [this, r, connectorId, jobId, tooBig] {
+    QObject::connect(r, &QNetworkReply::finished, m_anchor, [this, r, connectorId, jobId, tooBig, askedUrl, askedTier] {
         r->deleteLater();
         const int status = r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const std::string body = *tooBig ? std::string() : r->readAll().toStdString();
         std::lock_guard<std::recursive_mutex> lk(m_mtx);
         json c = connectorById(connectorId);
         if (c.is_null()) return;
+        // the connector moved while this list was on its way: it describes the old address (AG-R2-1)
+        if (trimSlash(jstr(c, "baseUrl")) != askedUrl || jstr(c, "privacy") != askedTier) {
+            if (!jobId.empty()) { auto it = m_jobs.find(jobId); if (it != m_jobs.end()) finishJob(it->second, "error", "the connector changed while it was checked"); }
+            return;
+        }
         std::string err;
         json list = json::array();
         if (*tooBig) err = "the model list is too large";
@@ -647,6 +698,13 @@ json AiGatewayCoreImpl::startChat(const std::string& caller0, const json& req0, 
     if (!req.contains("messages") || !req["messages"].is_array() || req["messages"].empty()) return json({{"ok", false}, {"error", "messages are needed"}});
     if (req.dump().size() > kMaxRequestBytes) return json({{"ok", false}, {"error", "the request is too large (4 MB at most)"}});
     const std::string caller = caller0.empty() ? "unknown" : caller0.substr(0, 64);
+    // what one app, and everyone together, may have running at once (AG-R2-4): every answer may cost
+    {
+        size_t all = 0, mine = 0;
+        for (const auto& kv : m_jobs) if (kv.second->kind == "chat" && kv.second->state == "running") { all++; if (kv.second->caller == caller) mine++; }
+        if (all >= kMaxRunningJobs) return json({{"ok", false}, {"error", "AI Gateway is busy (" + std::to_string(kMaxRunningJobs) + " answers running) - try again in a moment"}, {"code", "busy"}});
+        if (!viewCaller() && mine >= kMaxRunningPerApp) return json({{"ok", false}, {"error", "this app has " + std::to_string(kMaxRunningPerApp) + " answers running already - wait for one"}, {"code", "busy"}});
+    }
     // the privacy floor: the caller's, never below the user's setting
     std::string minPrivacy = jstr(m_settings, "minPrivacy", "standard");
     const std::string asked = jstr(req, "minPrivacy");
@@ -939,7 +997,14 @@ std::string AiGatewayCoreImpl::openSession(std::string caller, std::string sessi
     try { in = json::parse(sessionJson); } catch (...) { return json({{"ok", false}, {"error", "the session isn't JSON"}}).dump(); }
     if (!in.is_object()) return json({{"ok", false}, {"error", "the session must be an object"}}).dump();
     expireSessions();
-    if (m_sessions.size() >= kMaxSessions) return json({{"ok", false}, {"error", "too many open sessions - close some in AI Gateway"}}).dump();
+    if (m_sessions.size() >= kMaxSessions) return json({{"ok", false}, {"error", "too many open sessions - close some in AI Gateway"}, {"code", "busy"}}).dump();
+    // one app can't take every session (AG-R2-4)
+    if (!viewCaller()) {
+        const std::string me = appName(caller);
+        size_t mine = 0;
+        for (const auto& kv : m_sessions) if (kv.second->caller == me) mine++;
+        if (mine >= kMaxSessionsPerApp) return json({{"ok", false}, {"error", "this app has " + std::to_string(kMaxSessionsPerApp) + " sessions open already - close one first"}, {"code", "busy"}}).dump();
+    }
     std::string minPrivacy = jstr(m_settings, "minPrivacy", "standard");
     const std::string asked = jstr(in, "minPrivacy");
     if (!asked.empty()) {
@@ -969,7 +1034,9 @@ std::string AiGatewayCoreImpl::sessionChat(std::string sessionId, std::string tu
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     expireSessions();
     auto it = m_sessions.find(sessionId);
-    if (it == m_sessions.end()) return json({{"ok", false}, {"error", "no such session (it was closed, expired, or AI Gateway restarted)"}, {"code", "no_session"}}).dump();
+    // the id is a capability, and only its owner (or the AI Gateway app) may use it (AG-R2-5)
+    if (it == m_sessions.end() || (!viewCaller() && it->second->caller != appName("")))
+        return json({{"ok", false}, {"error", "no such session (it was closed, expired, or AI Gateway restarted)"}, {"code", "no_session"}}).dump();
     auto se = it->second;
     if (!se->jobId.empty()) return json({{"ok", false}, {"error", "the session is still answering"}, {"code", "busy"}}).dump();
     json in;
@@ -1335,8 +1402,11 @@ void AiGatewayCoreImpl::probeModule(const std::string& name, const std::string& 
         if (tierRank(tier) < 0) tier = "standard";
         if (tier == "local") tier = "tee-e2ee";
         // a module added from a preset is labelled by it and can't claim more privacy than it says
+        // a module name is not proof of who made the module (any package may take any name): only a
+        // preset the gateway ships vouches for more than standard (AG-R2-2)
         const json pm = presetForModule(name);
-        if (!pm.is_null() && tierRank(tier) > tierRank(jstr(pm, "privacy", "standard"))) tier = jstr(pm, "privacy", "standard");
+        const std::string vouched = pm.is_null() ? std::string("standard") : jstr(pm, "privacy", "standard");
+        if (tierRank(tier) > tierRank(vouched)) tier = vouched;
         json entry = {{"id", name}, {"preset", "module"}, {"fromPreset", pm.is_null() ? std::string() : jstr(pm, "id")}, {"module", name}, {"name", jstr(d, "name", name)}, {"privacy", tier},
                       {"ready", jtrue(d, "ready")}, {"enabled", true}, {"baseUrl", ""}, {"removable", userAddedModule(name)}};
         for (const char* k : {"setup", "note", "stats", "enclave"}) if (d.contains(k)) entry[k] = d[k];
@@ -1404,11 +1474,18 @@ void AiGatewayCoreImpl::runModuleChat(std::shared_ptr<Job> j, json body) {
 void AiGatewayCoreImpl::pollModuleJob(std::shared_ptr<Job> j) {
     QTimer::singleShot(700, m_anchor, [this, j] {
         std::string mj;
+        bool timedOut = false;
         {
             std::lock_guard<std::recursive_mutex> lk(m_mtx);
             if (j->state != "running") return;
-            if (nowMs() - j->startedMs > kMaxJobMs) { finishJob(j, "error", "the answer took longer than 15 minutes"); return; }
+            timedOut = nowMs() - j->startedMs > maxJobMs();
             mj = j->moduleJob;
+        }
+        if (timedOut) {
+            // the connector may still be working (and paying): tell it to stop (AG-R2-7)
+            if (!mj.empty()) moduleCall(j->connector, "cancel", mj, [](const json&) {});
+            finishJob(j, "error", "the answer took longer than 15 minutes");
+            return;
         }
         moduleCall(j->connector, "job", mj, [this, j](const json& r) {
             const std::string st = jstr(r, "state");

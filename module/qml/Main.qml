@@ -160,11 +160,15 @@ Item {
         var so = Object.assign({}, settingsObj); so.pinnedModels = p; settingsObj = so   // show it at once
         call("setSettings", [JSON.stringify({ pinnedModels: p })], function (r) { var v = parse(r); if (!v || !v.ok) { toast(v && v.error ? v.error : "couldn't save the pin"); refresh() } })
     }
-    // is a URL's host this computer? (the core uses the same rule for the "On this device" tier)
+    // is a URL's host this computer? The same rule as the core's (AG-R2-6): exactly "localhost", or a
+    // loopback ADDRESS (127.0.0.0/8 written as four numbers, ::1); a name like 127.evil.example is not.
+    // Saved connectors use the core's own answer (their "remote" field); this is for a URL being typed.
     function isLoopback(url) {
         var m = /^https?:\/\/(\[[^\]]*\]|[^\/:]+)/i.exec(String(url || "")); if (!m) return false
         var h = m[1].toLowerCase()
-        return h === "localhost" || h === "[::1]" || h.indexOf("127.") === 0
+        if (h === "localhost" || h === "[::1]" || h === "[0:0:0:0:0:0:0:1]") return true
+        var q = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h)
+        return !!q && Number(q[1]) < 256 && Number(q[2]) < 256 && Number(q[3]) < 256
     }
     // speed of one answer: time to first token, tokens per second, total time
     function secs(ms) { ms = Number(ms || 0); return ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(ms < 10000 ? 1 : 0) + " s" }
@@ -588,7 +592,7 @@ Item {
                                     Text { textFormat: Text.PlainText; text: modelData.name; color: root.cText; font.pixelSize: 15; font.bold: true }
                                     Rectangle { radius: 4; color: "transparent"; border.color: root.tierColor(modelData.privacy); implicitWidth: tl.implicitWidth + 10; implicitHeight: tl.implicitHeight + 4
                                                 Text { textFormat: Text.PlainText; id: tl; anchors.centerIn: parent; text: modelData.privacyNote ? "Varies by model" : (root.tierNames[modelData.privacy] || modelData.privacy); color: root.tierColor(modelData.privacy); font.pixelSize: 11 } }
-                                    LogosBadge { visible: !root.isLoopback(modelData.baseUrl); text: "Remote"; color: Theme.palette.textSecondary }
+                                    LogosBadge { visible: modelData.remote === undefined ? !root.isLoopback(modelData.baseUrl) : modelData.remote === true; text: "Remote"; color: Theme.palette.textSecondary }
                                     ExperimentalBadge { visible: !!(root.presetById(modelData.preset) || {}).experimental }
                                     Item { Layout.fillWidth: true }
                                     Btn { text: "Test"; onClicked: root.call("testConnector", [modelData.id], function () { root.toast("Testing " + modelData.name + "…") }) }

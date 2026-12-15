@@ -40,12 +40,20 @@ harness.
 
 ## Accepted, documented limits
 
-- **Any module can change settings and connectors** (AIGW-6, the remainder). It can lower the global privacy
-  floor, add a remote custom connector with a declared tier (not `local`), remove connectors, and turn on or
-  rotate the local endpoint.
-  - It can no longer move a stored key (AIGW-1) or fake "on this device".
-  - The real fix is platform caller identity, so that configuration is accepted only from AI Gateway's own
-    view. This is an upstream ask.
+- **Admin calls are limited by module NAME, not by package** (AIGW-6 remainder, then AG-1 in 0.2.5 and
+  AG-R2-2 in 0.2.6). Since 0.2.5 the runtime's caller (`logos::currentCaller()`) decides: only modules
+  named `ai_gateway_backend` / `ai_gateway` (AI Gateway's own view) and the user at the command line may
+  change settings and connectors, read the user's instructions, saved chats and the endpoint token. The
+  platform doesn't bind a module name to a package, so **a package that ships a module with one of those
+  names gets the same rights**.
+  - Every module runs as the same OS user, so any installed module can also read the gateway's files
+    (`connectors.json` with the keys, `settings.json` with the endpoint token), whatever the API allows.
+    Key masking in `connectors()` is a UI courtesy, not an isolation boundary.
+  - So: **install only modules you trust**; the gateway can't protect its keys from another installed
+    module. The real fix is platform package identity and per-module file isolation; an upstream ask.
+  - What a module name can't buy: a connector module no preset vouches for is `standard`, whatever it
+    claims (AG-R2-2); a custom connector can claim an enclave tier only on this computer (AG-2); a moved
+    preset is `standard` (AG-3, AG-R2-1).
 - **The session is consent once, not per turn** (ADR 0002). The session's app can send any message, and
   replace the document, until the session ends.
 - **TEE tiers are the provider's claim** until attestation checks exist.
