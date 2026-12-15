@@ -358,18 +358,36 @@ int main(int argc, char** argv) {
         // a second connector module (Routstr): same contract, its own privacy
         auto& rs = core.modules().routstr_core;
         const size_t before = J(core.models()).size();
-        rs.installed = true; rs.ready = true; rs.privacy = "standard"; rs.name = "Routstr (test)"; rs.jobPolls = 0;
+        rs.installed = true; rs.ready = true; rs.privacy = "tee-e2ee"; rs.name = "Routstr (test)"; rs.jobPolls = 0;
         core.refreshModels();
+        pump(500);
+        CHECK(J(core.models()).size() == before, "routstr_core: installed but not added from its preset, it is not used");
+        bool routstrPreset = false; for (auto& p : J(core.presets())) if (p.value("id", "") == "routstr" && p.value("module", "") == "routstr_core" && p.value("kind", "") != "local") routstrPreset = true;
+        CHECK(routstrPreset, "Routstr is a remote provider preset backed by routstr_core");
+        bool privatePreset = false; for (auto& p : J(core.presets())) if (p.value("id", "") == "private-ai") privatePreset = true;
+        CHECK(!privatePreset, "no Private AI preset in the published list");
+        json add = J(core.saveConnector(R"({"preset":"routstr"})"));
+        CHECK(add.value("ok", false) && add.value("id", "") == "routstr_core", "adding the Routstr preset adds its module connector");
         CHECK(waitUntil([&] { return J(core.models()).size() == before + 1; }, 3000), "routstr_core: its models join");
         json rm = json::object(); for (auto& m : J(core.models())) if (m.value("connector", "") == "routstr_core") rm = m;
         CHECK(rm.value("id", "") == "routstr_core/qwen/x" && rm.value("privacy", "") == "standard", "routstr_core: a model can't claim more than its connector (standard): " + rm.value("privacy", std::string()));
         json c5 = J(core.chat("tester", R"({"model":"routstr_core/qwen/x","messages":[{"role":"user","content":"paid in sats"}]})"));
         const std::string rj = c5.value("jobId", "");
-        CHECK(waitUntil([&] { return J(core.job(rj)).value("state", "") != "running"; }, 5000) && J(core.job(rj)).value("text", "") == "sealed: paid in sats", "routstr_core: chat routed to it");
+        CHECK(waitUntil([&] { return J(core.job(rj)).value("state", "") != "running"; }, 5000) && J(core.job(rj)).value("text", "") == "sealed: paid in sats", "routstr_core: chat routed to it: " + J(core.job(rj)).dump() + c5.dump());
         CHECK(!J(core.chat("tester", R"({"model":"routstr_core/qwen/x","minPrivacy":"tee","messages":[{"role":"user","content":"x"}]})")).value("ok", true), "routstr_core: not used when an app asks for more privacy");
         rs.installed = false;
         core.refreshModels();
         CHECK(waitUntil([&] { return J(core.models()).size() == before; }, 3000), "routstr_core: uninstalled, its models go");
+        auto conn = [&](const std::string& id) { for (auto& c : J(core.connectors())) if (c.value("id", "") == id) return c; return json(); };
+        CHECK(waitUntil([&] { json c = conn("routstr_core"); return !c.is_null() && c.value("error", "").find("not installed") == 0; }, 3000), "added but not installed: the card says to install it");
+        CHECK(conn("routstr_core").value("removable", false), "a connector added from a preset can be removed");
+        CHECK(J(core.removeConnector("routstr_core")).value("ok", false) && conn("routstr_core").is_null(), "removing it stops using the module");
+        CHECK(!J(core.removeConnector("private_ai_core")).value("ok", true), "an auto-detected module can't be removed here");
+        core.modules().asked.clear();
+        core.refreshModels(); pump(500);
+        bool askedRoutstr = false; for (auto& n : core.modules().asked) if (n == "routstr_core") askedRoutstr = true;
+        CHECK(!askedRoutstr, "a removed module is no longer called");
+        for (auto& n : core.modules().asked) CHECK(n == "private_ai_core" || n == "routstr_core", "only known connector modules are called: " + n);
     }
 
     fake.kill(); fake.waitForFinished();

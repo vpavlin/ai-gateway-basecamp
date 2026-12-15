@@ -115,6 +115,10 @@ private:
     void runModuleChat(std::shared_ptr<Job> j, json body);
     void pollModuleJob(std::shared_ptr<Job> j);
     bool isModuleConnector(const std::string& id) const;
+    bool knownModule(const std::string& name) const;
+    bool userAddedModule(const std::string& name) const;
+    std::vector<std::string> wantedModules() const;
+    json presetForModule(const std::string& name) const;
 
     std::recursive_mutex m_mtx;
     std::string m_dataDir;

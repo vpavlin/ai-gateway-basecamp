@@ -59,12 +59,12 @@ inline const char* kPresets = R"json([
     "steps": ["Sign in at cloud.near.ai.", "Buy credits, or stake NEAR for inference credits.", "Create an API key in the dashboard.", "Paste it here and press Test."]
   },
   {
-    "id": "private-ai", "experimental": true, "name": "Private AI (Logos prototype)", "kind": "private",
-    "baseUrl": "http://127.0.0.1:8791/v1", "needsKey": false, "privacy": "tee-e2ee", "capabilities": { "jsonSchema": false, "tools": false },
-    "privacyNote": "Encrypted on this computer to an attested enclave; sent over Tor and paid with anonymous e-cash, so nobody on the way can read it or tell who asked",
-    "blurb": "A prototype by Logos. A connector on this computer checks the provider's enclave (Phala), encrypts your request to it, and sends it over Tor to a node that pays the provider. You pay the node with e-cash from a Logos allowance, so neither the node nor the provider learns who you are. No tools or structured output: their definitions would travel unencrypted.",
-    "links": {},
-    "steps": ["Start the Private AI connector on this computer (it listens on 127.0.0.1:8791).", "Claim your allowance in the connector.", "Press Test: the models the node offers appear here."]
+    "id": "routstr", "name": "Routstr", "kind": "decentralised", "module": "routstr_core",
+    "needsKey": false, "privacy": "standard", "capabilities": { "jsonSchema": false, "tools": false },
+    "privacyNote": "The node and the provider behind it read your prompt; Tor and e-cash hide who asked",
+    "blurb": "An open market of AI nodes, paid per answer with Cashu e-cash over Tor. No account and no API key: Cashu Wallet pays each answer within a weekly limit you approve, and the change comes back.",
+    "links": { "home": "https://routstr.com", "providers": "https://routstr.com/providers" },
+    "steps": ["Install the Routstr and Cashu Wallet modules (Basecamp \u2192 Package manager).", "Press Add. Cashu Wallet then asks you to allow Routstr to spend: pick a mint where you have sats, and allow it.", "No sats yet? In Cashu Wallet \u2192 Top up, pay a small Lightning invoice. A short answer costs about a sat."]
   },
   {
     "id": "nilai", "experimental": true, "name": "Nillion nilAI", "kind": "private",

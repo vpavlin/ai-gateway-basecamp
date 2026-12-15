@@ -490,7 +490,7 @@ Item {
                                     Item { Layout.fillWidth: true }
                                     Btn { text: "Test"; onClicked: root.call("testConnector", [modelData.id], function () { root.toast("Testing " + modelData.name + "…") }) }
                                     Btn { visible: modelData.preset !== "module"; text: "Edit"; onClicked: { root.editId = modelData.id; root.editPreset = root.presetById(modelData.preset) } }
-                                    Btn { visible: modelData.preset !== "module"; danger: true; text: "Remove"; onClicked: root.call("removeConnector", [modelData.id], function () { root.refresh() }) }
+                                    Btn { visible: modelData.preset !== "module" || !!modelData.removable; danger: true; text: "Remove"; onClicked: root.call("removeConnector", [modelData.id], function () { root.refresh() }) }
                                 }
                                 Text { textFormat: Text.PlainText; visible: modelData.preset !== "module"; color: root.cSec; font.pixelSize: 12; text: modelData.baseUrl + (modelData.hasKey ? "  ·  key " + modelData.apiKey : "") }
                                 // a connector module (e.g. Private AI): set up in its own module and the wallet
@@ -611,17 +611,30 @@ Item {
                             delegate: Btn { text: modelData; onClicked: { var u = String(edCol.p.links[modelData] || ""); if (/^https?:\/\//.test(u)) Qt.openUrlExternally(u) } }
                         }
                     }
-                    Text { textFormat: Text.PlainText; text: "Base URL"; color: root.cSec; Layout.topMargin: 8 }
-                    Field { id: edUrl; Layout.fillWidth: true; text: edCol.p.baseUrl || ""; placeholderText: "https://…/v1" }
-                    Text { textFormat: Text.PlainText; text: edCol.p.needsKey ? "API key" : "API key (optional)"; color: root.cSec }
-                    Field { id: edKey; Layout.fillWidth: true; echoMode: TextInput.Password; placeholderText: root.editId ? "leave empty to keep the stored key" : "paste the key" }
+                    // a preset backed by a connector module: nothing to type, the module and the wallet do the rest
+                    RowLayout {
+                        visible: !!edCol.p.module; Layout.topMargin: 8
+                        Btn {
+                            primary: true; text: "Add " + (edCol.p.name || "")
+                            onClicked: root.call("saveConnector", [JSON.stringify({ preset: edCol.p.id })], function (r) {
+                                var v = root.parse(r)
+                                if (!v || !v.ok) { root.toast(v && v.error ? v.error : "couldn't add it"); return }
+                                root.toast("Added. Its card below shows what's left to set up.")
+                                root.editPreset = null; root.refresh()
+                            })
+                        }
+                    }
+                    Text { textFormat: Text.PlainText; visible: !edCol.p.module; text: "Base URL"; color: root.cSec; Layout.topMargin: 8 }
+                    Field { id: edUrl; visible: !edCol.p.module; Layout.fillWidth: true; text: edCol.p.baseUrl || ""; placeholderText: "https://…/v1" }
+                    Text { textFormat: Text.PlainText; visible: !edCol.p.module; text: edCol.p.needsKey ? "API key" : "API key (optional)"; color: root.cSec }
+                    Field { id: edKey; visible: !edCol.p.module; Layout.fillWidth: true; echoMode: TextInput.Password; placeholderText: root.editId ? "leave empty to keep the stored key" : "paste the key" }
                     RowLayout {
                         visible: edCol.p.id === "custom"
                         Text { textFormat: Text.PlainText; text: "Privacy tier"; color: root.cSec }
                         TierChips { id: edTier; Layout.fillWidth: true; onChosen: function (t) { value = t } }
                     }
                     RowLayout {
-                        Layout.topMargin: 8
+                        Layout.topMargin: 8; visible: !edCol.p.module
                         Btn {
                             primary: true
                             text: root.editId ? "Save" : "Add and test"

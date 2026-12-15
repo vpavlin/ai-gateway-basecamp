@@ -6,8 +6,10 @@
 // a job whose updates arrive as jobUpdate events (and from job()), never a blocking call.
 #include "ai_gateway_core_impl.h"
 #include "aigw_presets.hpp"
+#include <set>
+#include <algorithm>
 #include "aigw_server.hpp"
-#include "logos_sdk.h"   // modules(): the connector modules (optional dependencies)
+#include "logos_lp_client.h"   // connector modules, called by name
 
 #include <QCoreApplication>
 #include <QMetaObject>
@@ -167,9 +169,10 @@ constexpr size_t kMaxRequestBytes = 4u << 20;     // what an app may send in one
 constexpr size_t kMaxTurnBytes = 1u << 20;        // one session turn
 constexpr size_t kMaxInstructionChars = 8000;     // the user's own instructions, each
 constexpr int kModuleProbeMs = 30000;
-// Connector modules this build knows (each an optional dependency with a contract): installed ones
-// appear as connectors; their answers arrive as whole messages.
-const char* const kConnectorModules[] = {"private_ai_core", "routstr_core"};
+// Connector modules (ai-connector/1) are called by name at run time, not built in: a module the user
+// adds from a preset ("module" field, e.g. Routstr), plus these, shown only when installed.
+const char* const kAutoModules[] = {"private_ai_core"};
+constexpr int kModuleCallMs = 20000;
 // a connector module is third-party code: a field of the wrong type is false, never an exception (PA-9)
 bool jtrue(const nlohmann::json& o, const char* k) { return o.is_object() && o.contains(k) && o[k].is_boolean() && o[k].get<bool>(); }
 }  // namespace
@@ -368,6 +371,17 @@ std::string AiGatewayCoreImpl::saveConnector(std::string connectorJson) {
     const std::string presetId = jstr(in, "preset", "custom");
     const json p = presetFor(presetId);
     if (p.is_null()) return json({{"ok", false}, {"error", "unknown preset " + presetId}}).dump();
+    // a preset backed by a connector module: adding it means looking for that module
+    if (!jstr(p, "module").empty()) {
+        const std::string mod = jstr(p, "module");
+        if (!userAddedModule(mod)) {
+            if (!m_settings.contains("moduleConnectors") || !m_settings["moduleConnectors"].is_array()) m_settings["moduleConnectors"] = json::array();
+            m_settings["moduleConnectors"].push_back(mod);
+            saveSettings();
+        }
+        post([this, mod] { probeModule(mod, ""); });
+        return json({{"ok", true}, {"id", mod}, {"module", true}}).dump();
+    }
     // validate before touching anything: a refused save must leave no connector behind
     std::string newUrl;
     if (in.contains("baseUrl") && in["baseUrl"].is_string()) {
@@ -411,7 +425,16 @@ std::string AiGatewayCoreImpl::saveConnector(std::string connectorJson) {
 }
 std::string AiGatewayCoreImpl::removeConnector(std::string id) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
-    if (isModuleConnector(id)) return json({{"ok", false}, {"error", "this connector is a module: uninstall it in Basecamp to remove it"}}).dump();
+    if (isModuleConnector(id) || userAddedModule(id)) {
+        if (!userAddedModule(id)) return json({{"ok", false}, {"error", "this connector is a module: uninstall it in Basecamp to remove it"}}).dump();
+        json kept = json::array();
+        for (const auto& m : m_settings["moduleConnectors"]) if (!(m.is_string() && m.get<std::string>() == id)) kept.push_back(m);
+        m_settings["moduleConnectors"] = kept;
+        saveSettings();
+        m_moduleConnectors.erase(id); m_models.erase(id); m_modelErrors.erase(id);
+        modelsChanged(modelsJson().dump());
+        return json({{"ok", true}}).dump();
+    }
     json kept = json::array(); bool found = false;
     for (const auto& c : m_connectors) { if (jstr(c, "id") == id) found = true; else kept.push_back(c); }
     if (!found) return json({{"ok", false}, {"error", "no such connector"}}).dump();
@@ -1151,23 +1174,47 @@ void AiGatewayCoreImpl::moduleCall(const std::string& name, const std::string& m
             try { cb(json({{"ok", false}, {"error", "the module's answer was malformed"}})); } catch (...) {}
         }
     };
+    static const std::set<std::string> kMethods = {"describe", "models", "chat", "job", "cancel"};
+    if (!knownModule(name)) { cb(json({{"ok", false}, {"error", "unknown connector module"}})); return; }
+    if (!kMethods.count(method)) { cb(json({{"ok", false}, {"error", "unknown method"}})); return; }
     try {
-        // every connector module has the same five methods; only the typed wrapper differs
-        auto dispatch = [&](auto& m) {
-            if (method == "describe") m.describeAsync(done);
-            else if (method == "models") m.modelsAsync(done);
-            else if (method == "chat") m.chatAsync(arg, done);
-            else if (method == "job") m.jobAsync(arg, done);
-            else if (method == "cancel") m.cancelAsync(arg, done);
-            else cb(json({{"ok", false}, {"error", "unknown method"}}));
-        };
-        if (name == "private_ai_core") { dispatch(modules().private_ai_core); return; }
-        if (name == "routstr_core") { dispatch(modules().routstr_core); return; }
-    } catch (const std::exception& e) { cb(json({{"ok", false}, {"error", e.what()}})); return; }
-    cb(json({{"ok", false}, {"error", "unknown connector module"}}));
+        // one client per module, calling it by name as this module (moduleName() is the origin it
+        // authenticates as); kept for the life of the process
+        static std::map<std::string, std::unique_ptr<logos::LpClient>> clients;
+        auto& c = clients[name];
+        if (!c) c = std::make_unique<logos::LpClient>(name, moduleName().empty() ? std::string("ai_gateway_core") : moduleName());
+        json args = json::array();
+        if (method == "chat" || method == "job" || method == "cancel") args.push_back(arg);
+        c->invokeAsync(method, args, [done](json v) { done(v.is_string() ? v.get<std::string>() : (v.is_null() ? std::string() : v.dump())); }, kModuleCallMs);
+    } catch (const std::exception& e) { cb(json({{"ok", false}, {"error", e.what()}})); }
+}
+// The connector modules this gateway may call: the ones its presets name, and the auto-detected ones.
+bool AiGatewayCoreImpl::knownModule(const std::string& name) const {
+    for (const char* a : kAutoModules) if (name == a) return true;
+    for (const auto& p : m_presets) if (jstr(p, "module") == name) return true;
+    return false;
+}
+// The modules to look for: the auto-detected ones and those the user added from a preset.
+std::vector<std::string> AiGatewayCoreImpl::wantedModules() const {
+    std::vector<std::string> out;
+    for (const char* a : kAutoModules) out.push_back(a);
+    if (m_settings.contains("moduleConnectors") && m_settings["moduleConnectors"].is_array())
+        for (const auto& m : m_settings["moduleConnectors"]) if (m.is_string() && knownModule(m.get<std::string>()) && std::find(out.begin(), out.end(), m.get<std::string>()) == out.end()) out.push_back(m.get<std::string>());
+    return out;
+}
+bool AiGatewayCoreImpl::userAddedModule(const std::string& name) const {
+    if (!m_settings.contains("moduleConnectors") || !m_settings["moduleConnectors"].is_array()) return false;
+    for (const auto& m : m_settings["moduleConnectors"]) if (m.is_string() && m.get<std::string>() == name) return true;
+    return false;
+}
+json AiGatewayCoreImpl::presetForModule(const std::string& name) const {
+    for (const auto& p : m_presets) if (jstr(p, "module") == name) return p;
+    return json();
 }
 void AiGatewayCoreImpl::probeModules() {
-    for (const char* name : kConnectorModules) probeModule(name, "");
+    std::vector<std::string> names;
+    { std::lock_guard<std::recursive_mutex> lk(m_mtx); names = wantedModules(); }
+    for (const auto& name : names) probeModule(name, "");
 }
 void AiGatewayCoreImpl::probeModule(const std::string& name, const std::string& jobId) {
     {
@@ -1191,6 +1238,15 @@ void AiGatewayCoreImpl::probeModule(const std::string& name, const std::string& 
                 m_probing[name] = false;
                 had = m_moduleConnectors.contains(name);
                 if (had) { m_moduleConnectors.erase(name); m_models.erase(name); m_modelErrors.erase(name); }
+                // added by the user but not installed (or not running): say what to install
+                const json p = presetForModule(name);
+                if (userAddedModule(name) && !p.is_null()) {
+                    m_moduleConnectors[name] = json({{"id", name}, {"preset", "module"}, {"fromPreset", jstr(p, "id")}, {"module", name}, {"name", jstr(p, "name", name)},
+                        {"privacy", jstr(p, "privacy", "standard")}, {"ready", false}, {"enabled", true}, {"baseUrl", ""}, {"removable", true},
+                        {"setup", json::array({json({{"label", "Install it"}, {"help", "Install " + jstr(p, "name", name) + " (" + name + ") and Cashu Wallet in Basecamp's package manager. This card updates by itself once it runs."}})})}});
+                    m_modelErrors[name] = "not installed: " + name;
+                    had = true;
+                }
             }
             if (had) modelsChanged(models());
             finishTest(0, jstr(d, "error", "the module isn't running"));
@@ -1201,8 +1257,11 @@ void AiGatewayCoreImpl::probeModule(const std::string& name, const std::string& 
         std::string tier = jstr(d, "privacy", "standard");
         if (tierRank(tier) < 0) tier = "standard";
         if (tier == "local") tier = "tee-e2ee";
-        json entry = {{"id", name}, {"preset", "module"}, {"module", name}, {"name", jstr(d, "name", name)}, {"privacy", tier},
-                      {"ready", jtrue(d, "ready")}, {"enabled", true}, {"baseUrl", ""}};
+        // a module added from a preset is labelled by it and can't claim more privacy than it says
+        const json pm = presetForModule(name);
+        if (!pm.is_null() && tierRank(tier) > tierRank(jstr(pm, "privacy", "standard"))) tier = jstr(pm, "privacy", "standard");
+        json entry = {{"id", name}, {"preset", "module"}, {"fromPreset", pm.is_null() ? std::string() : jstr(pm, "id")}, {"module", name}, {"name", jstr(d, "name", name)}, {"privacy", tier},
+                      {"ready", jtrue(d, "ready")}, {"enabled", true}, {"baseUrl", ""}, {"removable", userAddedModule(name)}};
         for (const char* k : {"setup", "note", "stats", "enclave"}) if (d.contains(k)) entry[k] = d[k];
         {
             std::lock_guard<std::recursive_mutex> lk(m_mtx);

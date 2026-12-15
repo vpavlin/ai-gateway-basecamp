@@ -3,9 +3,13 @@
 // compile and run outside nix/Basecamp. The real header comes from logos-module-builder.
 #include <functional>
 #include <map>
+#include <vector>
 #include <string>
 #include <nlohmann/json.hpp>
 #include <QTimer>
+#include <QString>
+#include <QVariant>
+#include <QVariantList>
 #define logos_events public
 
 // private_ai_core as AI Gateway sees it (an ai-connector/1 module, an optional dependency): async
@@ -46,7 +50,17 @@ struct FakePrivateAi {
     }
     void cancelAsync(const std::string& id, StrCb cb) { cancelled = id; later(cb, R"({"ok":true})"); }
 };
-struct FakeModules { FakePrivateAi private_ai_core; FakePrivateAi routstr_core; };
+// The connector modules the fake by-name client (logos_lp_client.h) reaches, and every name it was asked for.
+struct FakeModules {
+    FakePrivateAi private_ai_core, routstr_core;
+    std::vector<std::string> asked;
+    static FakeModules*& current() { static FakeModules* p = nullptr; return p; }
+    FakePrivateAi* find(const std::string& n) { return n == "private_ai_core" ? &private_ai_core : n == "routstr_core" ? &routstr_core : nullptr; }
+    FakeModules* prev = nullptr;
+    FakeModules() { prev = current(); current() = this; }
+    ~FakeModules() { if (current() == this) current() = prev; }
+    FakeModules(const FakeModules&) = delete;
+};
 
 class LogosModuleContext {
 public:
@@ -54,6 +68,7 @@ public:
     FakeModules& modules() { return m_fakeModules; }
     void fakeStart() { onContextReady(); }
     const std::string& instancePersistencePath() const { return m_fakePersist; }
+    const std::string& moduleName() const { static const std::string n = "ai_gateway_core"; return n; }
     std::string m_fakePersist;
     FakeModules m_fakeModules;
 protected:
