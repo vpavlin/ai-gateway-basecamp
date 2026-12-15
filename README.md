@@ -57,6 +57,18 @@ package, and every module runs as the same user and can read the gateway's files
 only modules you trust (ADR 0003, "Accepted, documented limits"). Per app: at most 5 open sessions and 4
 answers running at once (16 for everyone together).
 
+**Call from a module, not from QML.** The gateway tells apps apart by the calling module's name. A QML
+view calling `ai_gateway_core` directly reaches it through the host, which carries no name, so every such
+app would be the same app: those callers get no sessions, no usage of their own, and 2 running answers
+shared between all of them. Call the core from your app's core or backend module (or use the intents).
+
+**What "On this device" means.** Only a model that runs on this computer: a local runtime's address
+must be this computer, and the model must run there. Ollama's cloud models (`…-cloud`, `…:cloud`, or any
+model `/api/tags` lists with a `remote_host`) are standard, not local.
+
+**Connector modules found installed** (e.g. `private_ai_core`) are listed but get no prompt until you press
+"Use it" on their card once.
+
 ## Using it from your app
 
 **From a view (QML): intents.** Declare the intent in your `metadata.json`:
@@ -83,7 +95,10 @@ logos.request("ai.ask", { prompt: "Summarize this in three bullet points", conte
 **From a core module: the core API** (no dialog). Declare `ai_gateway_core` as a dependency, then:
 
 - `chat(caller, requestJson)` → `{ok, jobId, model, privacy}`. `requestJson` is an OpenAI chat request
-  plus optional `connector` and `minPrivacy`.
+  plus optional `connector` and `minPrivacy`. Only the fields about the answer reach the provider:
+  `messages`, `temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `presence_penalty`,
+  `frequency_penalty`, `response_format`, `tools`, `tool_choice`. One answer per request (`n` is not passed);
+  `store`, `metadata`, `user` and `stream_options` are the gateway's.
 - Read the answer with `job(jobId)`: `{state: running|done|error|cancelled, text, usage}`.
   - Keep `jobId` to yourself: it is what lets you read the answer.
   - `jobUpdate(watchId, {id, state})` events only say that something changed. Every module can see events,
@@ -98,7 +113,9 @@ Basecamp, so a per-message `ai.chat` means a dialog per message. Instead (ADR 00
    refuses the request with `not_declared`.
 1. Ask once with `logos.request("ai.session", { title, purpose, system, document, minPrivacy }, cb)`.
    The user allows it and picks the model; `res.data` is `{sessionId, model, connector, privacy}`.
-2. Send each turn from your **core**. Declare `"optional_dependencies": ["ai_gateway_core"]`, then
+2. Send each turn from your **core** (or backend) module. The session belongs to your app's name as
+   Basecamp gave it to the intent (your view, e.g. `fileverse`); turns are accepted from that name and
+   from `<name>_core` and `<name>_backend`. Declare `"optional_dependencies": ["ai_gateway_core"]`, then
    call `sessionChat(sessionId, {"message": "…", "document": "<only when it changed>"})` →
    `{ok, jobId}`.
    - The gateway keeps the history and the latest document. Send only what is new.

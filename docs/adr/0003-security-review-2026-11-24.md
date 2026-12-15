@@ -42,7 +42,7 @@ harness.
 
 - **Admin calls are limited by module NAME, not by package** (AIGW-6 remainder, then AG-1 in 0.2.5 and
   AG-R2-2 in 0.2.6). Since 0.2.5 the runtime's caller (`logos::currentCaller()`) decides: only modules
-  named `ai_gateway_backend` / `ai_gateway` (AI Gateway's own view) and the user at the command line may
+  named `ai_gateway_backend` (AI Gateway's own view; `ai_gateway` too until 0.2.7, see AG-R3-6) and the user at the command line may
   change settings and connectors, read the user's instructions, saved chats and the endpoint token. The
   platform doesn't bind a module name to a package, so **a package that ships a module with one of those
   names gets the same rights**.
@@ -57,3 +57,24 @@ harness.
 - **The session is consent once, not per turn** (ADR 0002). The session's app can send any message, and
   replace the document, until the session ends.
 - **TEE tiers are the provider's claim** until attestation checks exist.
+
+## Round 3 (core 0.2.7 / view 0.4.4)
+
+| Id | Fix |
+|----|-----|
+| AG-R3-1 | 0.2.6 refused every `ai.session` turn from a real app: the session is opened for the requester's view name (`fileverse`) and turns come from `fileverse_core` / `fileverse_backend`. A session now belongs to that name and its `_core` and `_backend` modules (chosen over "first caller owns it": deterministic, and the id stays a 128-bit capability). |
+| AG-R3-2 | Ollama's cloud models (`-cloud` / `:cloud`, or a `remote_host` in `/api/tags`) are standard, never "On this device" / verified, so a `local` floor never reaches them. The view's "leaves this computer" warning follows the model's tier. |
+| AG-R3-3 | Host and unknown callers (a QML app calling the core directly; the host carries no name) can't open or use sessions, see no usage, and share 2 running answers. The local endpoint is attributed as "local endpoint" (cap 4). |
+| AG-R3-4 | Only listed request fields go upstream; `n`, `store`, `metadata`, `user` are dropped and `stream_options.include_usage` is always the gateway's. |
+| AG-R3-5 | Local endpoint: Host/Origin/token are checked as soon as the headers end (headers capped at 16 KiB, 5 s to arrive, only new bytes scanned). When all 32 slots are taken, the oldest connection that hasn't passed the checks is dropped, so idle connections can't lock the user's client out. |
+| AG-R3-6 | A module named `ai_gateway` gets no admin rights (the view calls only as `ai_gateway_backend`). |
+| AG-R3-7 | A data directory that fails the owner/0700 checks (also `AIGW_CORE_DATA`) is neither read nor written; `about()` tells the view, which warns that nothing is saved. |
+| AG-R3-8 | Connector-module clients are members, cleared in the destructor, and an answer arriving after the core is gone is dropped. |
+| AG-R3-9 | An auto-detected connector module (`private_ai_core`) gets no prompt until the user presses "Use it" once. |
+| AG-R3-10 | A provider's error reaches apps without the connector's key and cut to 300 characters. |
+| AG-R3-11 | A job keeps the URL and key it was routed with; if the connector changes before the request goes out, the answer fails instead of going to the new address. |
+
+Also fixed: the start-up model refresh called the admin `refreshModels()`, which a real runtime refuses
+outside a call (no caller): connectors' models were read only once the view asked. The test SDK now gives
+code run from the event loop an Unknown caller, as the real one does, which is how this showed up.
+

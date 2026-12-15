@@ -16,5 +16,14 @@ struct LogosCaller {
     bool isModule(const std::string& n) const { return kind == CallerKind::Module && name == n; }
 };
 inline LogosCaller& fakeCaller() { static LogosCaller c; return c; }
-inline const LogosCaller& currentCaller() { return fakeCaller(); }
+// Per call, as in the SDK: the caller exists only while a dispatched call runs. A method the test calls
+// directly is such a call (it sees fakeCaller()); anything that runs from the event loop (the local
+// endpoint, network answers, timers) has no caller and sees Unknown. The test's pump()/waitUntil()
+// raise this depth while they process events.
+inline int& fakeLoopDepth() { static int d = 0; return d; }
+struct FakeEventLoop { FakeEventLoop() { fakeLoopDepth()++; } ~FakeEventLoop() { fakeLoopDepth()--; } };
+inline const LogosCaller& currentCaller() {
+    static const LogosCaller unknown = [] { LogosCaller c; c.kind = CallerKind::Unknown; c.name.clear(); return c; }();
+    return fakeLoopDepth() > 0 ? unknown : fakeCaller();
+}
 }

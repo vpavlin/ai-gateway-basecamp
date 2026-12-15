@@ -28,11 +28,11 @@ void AiGatewayCoreImpl::modelsChanged(const std::string&) { g_modelsChanged++; }
 
 static void pump(int ms) {
     QElapsedTimer t; t.start();
-    while (t.elapsed() < ms) { QCoreApplication::processEvents(QEventLoop::AllEvents, 20); QThread::msleep(5); }
+    while (t.elapsed() < ms) { { logos::FakeEventLoop loop; QCoreApplication::processEvents(QEventLoop::AllEvents, 20); } QThread::msleep(5); }
 }
 static bool waitUntil(std::function<bool()> f, int ms) {
     QElapsedTimer t; t.start();
-    while (t.elapsed() < ms) { if (f()) return true; QCoreApplication::processEvents(QEventLoop::AllEvents, 20); QThread::msleep(5); }
+    while (t.elapsed() < ms) { if (f()) return true; { logos::FakeEventLoop loop; QCoreApplication::processEvents(QEventLoop::AllEvents, 20); } QThread::msleep(5); }
     return f();
 }
 static json J(const std::string& s) { try { return json::parse(s); } catch (...) { return json(); } }
@@ -323,7 +323,10 @@ int main(int argc, char** argv) {
         CHECK(!J(core.saveConnector(R"({"id":"private_ai_core","preset":"custom","baseUrl":"http://x"})")).value("ok", true) && !J(core.removeConnector("private_ai_core")).value("ok", true), "a module connector can't be edited or removed here");
         pa.ready = true;
         core.refreshModels();
-        CHECK(waitUntil([&] { return J(core.models()).size() == before + 1; }, 3000), "ready: its models join");
+        pump(500);
+        CHECK(J(core.models()).size() == before && modConn().value("detected", false) && !modConn().value("enabled", true), "AG-R3-9: found installed and ready, it still gets nothing until the user turns it on");
+        CHECK(J(core.saveConnector(R"({"id":"private_ai_core","enabled":true})")).value("ok", false), "the user turns the detected module on");
+        CHECK(waitUntil([&] { return J(core.models()).size() == before + 1; }, 3000), "ready and on: its models join");
         json pm = json::object(); for (auto& m : J(core.models())) if (m.value("connector", "") == "private_ai_core") pm = m;
         CHECK(pm.value("id", "") == "private_ai_core/qwen/x" && pm.value("privacy", "") == "standard" && pm.value("tools", true) == false, "module model listed with its (capped) privacy and no tools");
         json c2 = J(core.chat("tester", R"({"model":"private_ai_core/qwen/x","stream":true,"messages":[{"role":"user","content":"secret question"}]})"));
@@ -385,7 +388,8 @@ int main(int argc, char** argv) {
         CHECK(waitUntil([&] { json c = conn("routstr_core"); return !c.is_null() && c.value("error", "").find("not running") == 0; }, 3000), "added but not running: the card says how to start it");
         CHECK(conn("routstr_core").value("removable", false), "a connector added from a preset can be removed");
         CHECK(J(core.removeConnector("routstr_core")).value("ok", false) && conn("routstr_core").is_null(), "removing it stops using the module");
-        CHECK(!J(core.removeConnector("private_ai_core")).value("ok", true), "an auto-detected module can't be removed here");
+        CHECK(J(core.removeConnector("private_ai_core")).value("ok", false), "AG-R3-9: a detected module the user turned on can be turned off again (Remove)");
+        CHECK(!J(core.removeConnector("private_ai_core")).value("ok", true), "and then there is nothing left to remove");
         core.modules().asked.clear();
         core.refreshModels(); pump(500);
         bool askedRoutstr = false; for (auto& n : core.modules().asked) if (n == "routstr_core") askedRoutstr = true;
@@ -505,7 +509,9 @@ int main(int argc, char** argv) {
         auto& pa = core.modules().private_ai_core;
         pa.installed = true; pa.ready = true; pa.fail = false; pa.jobPolls = 1000; pa.polls.clear(); pa.cancelled.clear();
         view(); core.refreshModels();
-        waitUntil([&] { return !modelsOf("private_ai_core").empty(); }, 3000);
+        waitUntil([&] { for (auto& c : J(core.connectors())) if (c.value("id", "") == "private_ai_core") return true; return false; }, 3000);
+        core.saveConnector(R"({"id":"private_ai_core","enabled":true})");
+        CHECK(waitUntil([&] { return !modelsOf("private_ai_core").empty(); }, 3000), "the slow module is on");
         as(logos::CallerKind::Module, "greedy");
         std::vector<std::string> jids;
         for (int k = 0; k < 4; k++) { json c = J(core.chat("", R"({"model":"private_ai_core/qwen/x","messages":[{"role":"user","content":"slow"}]})")); if (c.value("ok", false)) jids.push_back(c.value("jobId", "")); }
@@ -520,7 +526,7 @@ int main(int argc, char** argv) {
         ::setenv("AIGW_TEST_MAX_JOB_MS", "1500", 1);
         pa.cancelled.clear();
         json tj = J(core.chat("", R"({"model":"private_ai_core/qwen/x","messages":[{"role":"user","content":"forever"}]})"));
-        CHECK(waitUntil([&] { return J(core.job(tj.value("jobId", ""))).value("state", "") == "error" && !pa.cancelled.empty(); }, 6000), "AG-R2-7: the time limit cancels the module's job too (" + pa.cancelled + ")");
+        CHECK(waitUntil([&] { return J(core.job(tj.value("jobId", ""))).value("state", "") == "error" && !pa.cancelled.empty(); }, 6000), "AG-R2-7: the time limit cancels the module's job too (" + pa.cancelled + ") " + tj.dump() + J(core.job(tj.value("jobId", ""))).dump());
         ::unsetenv("AIGW_TEST_MAX_JOB_MS");
         pa.jobPolls = 2; pa.installed = false;
         view(); core.refreshModels(); core.removeConnector(eid);
@@ -541,9 +547,159 @@ int main(int argc, char** argv) {
         pump(300);
         // AG-R2-8: an app doesn't learn where the keys are
         as(logos::CallerKind::Module, "some_app");
-        CHECK(!J(core.about()).contains("dataDir") && J(core.about()).value("version", "") == "0.2.6", "AG-R2-8: about() gives an app the version, not the data directory");
+        CHECK(!J(core.about()).contains("dataDir") && J(core.about()).value("version", "") == "0.2.7", "AG-R2-8: about() gives an app the version, not the data directory");
         view();
         CHECK(J(core.about()).contains("dataDir"), "the view still sees it");
+    }
+
+    std::printf("round 3 (audit AG-R3-1..11):\n");
+    {
+        auto& who = logos::fakeCaller();
+        auto as = [&](logos::CallerKind k, const std::string& n) { who.kind = k; who.name = n; };
+        auto view = [&] { as(logos::CallerKind::Module, "ai_gateway_backend"); };
+        auto modelsOf = [&](const std::string& cid) { json out = json::array(); for (auto& m : J(core.models())) if (m.value("connector", "") == cid) out.push_back(m); return out; };
+        auto modelById = [&](const std::string& id) { for (auto& m : J(core.models())) if (m.value("id", "") == id) return m; return json(); };
+        // a shell command run off the test's thread while the core keeps answering on it
+        auto offThread = [&](const std::string& cmd) { std::string out; bool done = false; QThread* th = QThread::create([&] { out = sh(cmd); done = true; }); th->start(); waitUntil([&] { return done; }, 60000); th->wait(); delete th; return out; };
+        const std::string olog = std::string(tmp ? tmp : "/tmp") + "/aigw-ollama.log";
+        std::system(("rm -f '" + olog + "'").c_str());
+        QProcess oll;
+        oll.start("python3", {QString::fromStdString(dir + "/fake_ollama.py"), "18811", QString::fromStdString(olog)});
+        oll.waitForStarted();
+        pump(700);
+        view();
+        const std::string oid = J(core.saveConnector(R"({"preset":"ollama","baseUrl":"http://127.0.0.1:18811/v1"})")).value("id", "");
+        CHECK(waitUntil([&] { return modelsOf(oid).size() == 5 && modelById(oid + "/borrowed:latest").value("privacy", "") == "standard"; }, 5000), "the Ollama connector lists its models");
+        // AG-R3-2: cloud models are not on this device
+        const json local = modelById(oid + "/llama3.2:latest"), cloud1 = modelById(oid + "/gpt-oss:120b-cloud"), cloud2 = modelById(oid + "/glm-4.6:cloud"), borrowed = modelById(oid + "/borrowed:latest");
+        CHECK(local.value("privacy", "") == "local" && local.value("verified", false), "AG-R3-2: a model Ollama runs here is local and verified");
+        CHECK(cloud1.value("privacy", "") == "standard" && !cloud1.value("verified", true) && cloud2.value("privacy", "") == "standard" && !cloud2.value("verified", true), "AG-R3-2: Ollama's -cloud / :cloud models are standard, not verified");
+        CHECK(borrowed.value("privacy", "") == "standard" && !borrowed.value("verified", true), "AG-R3-2: a model /api/tags says runs elsewhere (remote_host) is standard too");
+        as(logos::CallerKind::Module, "some_app");
+        json lc = J(core.chat("", R"({"model":")" + oid + R"(/gpt-oss:120b-cloud","minPrivacy":"local","messages":[{"role":"user","content":"my medical record"}]})"));
+        CHECK(!lc.value("ok", true), "AG-R3-2: an app asking for local is never routed to a cloud model: " + lc.value("error", std::string()));
+        // AG-R3-4: only the answer's own fields go to the provider
+        std::system(("rm -f '" + olog + "'").c_str());
+        json fc = J(core.chat("", R"({"model":")" + oid + R"(/llama3.2:latest","n":8,"store":true,"metadata":{"a":1},"user":"u1","stream_options":{"include_usage":false},"temperature":0.2,"stop":["x"],"messages":[{"role":"user","content":"hi"}]})"));
+        CHECK(fc.value("ok", false) && waitUntil([&] { return J(core.job(fc.value("jobId", ""))).value("state", "") != "running"; }, 5000), "a chat with extra fields runs");
+        const json sent = J(sh("head -n 1 '" + olog + "'"));
+        CHECK(sent.is_object() && !sent.contains("n") && !sent.contains("store") && !sent.contains("metadata") && !sent.contains("user"), "AG-R3-4: n, store, metadata and user never reach the provider: " + sent.dump().substr(0, 300));
+        CHECK(sent.value("temperature", 0.0) == 0.2 && sent.contains("stop") && sent.contains("stream_options") && sent["stream_options"].value("include_usage", false), "AG-R3-4: listed fields pass, and the gateway always asks for usage");
+        // AG-R3-10: a provider's error never carries the key, and is short
+        view();
+        const std::string kid = J(core.saveConnector(R"({"preset":"custom","name":"leaky","baseUrl":"http://127.0.0.1:18811/v1","apiKey":"leaky-secret-key-0123456789"})")).value("id", "");
+        waitUntil([&] { return !modelsOf(kid).empty(); }, 5000);
+        as(logos::CallerKind::Module, "some_app");
+        json ec = J(core.chat("", json({{"model", kid + "/leak"}, {"messages", json::array({json({{"role", "user"}, {"content", "x"}})})}}).dump()));
+        waitUntil([&] { return J(core.job(ec.value("jobId", ""))).value("state", "") != "running"; }, 5000);
+        const std::string eerr = J(core.job(ec.value("jobId", ""))).value("error", "");
+        CHECK(!eerr.empty() && eerr.find("leaky-secret-key") == std::string::npos && eerr.size() <= 310, "AG-R3-10: the provider's error reaches the app without the key, cut short (" + std::to_string(eerr.size()) + " bytes) " + ec.dump().substr(0, 300) + J(core.job(ec.value("jobId", ""))).dump().substr(0, 300));
+        // AG-R3-11: an edit between routing and sending: the answer is not sent to the new address
+        view();
+        json rc = J(core.chat("ai_gateway", json({{"model", kid + "/llama3.2:latest"}, {"messages", json::array({json({{"role", "user"}, {"content", "x"}})})}}).dump()));
+        core.saveConnector(json({{"id", kid}, {"preset", "custom"}, {"baseUrl", "http://127.0.0.1:18765/v1"}, {"apiKey", "sekret"}}).dump());
+        waitUntil([&] { return J(core.job(rc.value("jobId", ""))).value("state", "") != "running"; }, 5000);
+        CHECK(rc.value("ok", false) && J(core.job(rc.value("jobId", ""))).value("error", "").find("changed") != std::string::npos, "AG-R3-11: a connector edited after routing fails the answer instead of sending it elsewhere: " + J(core.job(rc.value("jobId", ""))).value("error", std::string()));
+        core.removeConnector(kid);
+
+        // AG-R3-1: ai.session as Basecamp really names it: opened for the view name, used from its modules
+        view();
+        json so = J(core.openSession("fileverse", json({{"title", "doc"}, {"model", oid + "/llama3.2:latest"}}).dump()));
+        CHECK(so.value("ok", false), "the view opens a session for fileverse (the intent's requester)");
+        const std::string sid = so.value("sessionId", "");
+        as(logos::CallerKind::Module, "fileverse_core");
+        json t1 = J(core.sessionChat(sid, R"({"message":"hi"})"));
+        CHECK(t1.value("ok", false), "AG-R3-1: fileverse_core can chat in it: " + t1.dump().substr(0, 200));
+        pump(500);
+        as(logos::CallerKind::Module, "fileverse_backend");
+        CHECK(J(core.sessionChat(sid, R"({"message":"again"})")).value("ok", false), "AG-R3-1: so can fileverse_backend");
+        pump(500);
+        bool listed = false; for (auto& x : J(core.sessions())) if (x.value("caller", "") == "fileverse") listed = true;
+        CHECK(listed, "AG-R3-1: and it sees the session in sessions()");
+        as(logos::CallerKind::Module, "fileverse_evil");
+        CHECK(J(core.sessionChat(sid, R"({"message":"x"})")).value("code", "") == "no_session", "AG-R3-1: another name with the same prefix can't");
+        as(logos::CallerKind::Module, "fileverse_core");
+        CHECK(J(core.closeSession(sid)).value("ok", false), "AG-R3-1: the app's core can end it");
+
+        // AG-R3-3: apps the runtime can't name get no sessions or usage, and a small shared cap
+        view();
+        json vs = J(core.openSession("someapp", json({{"title", "x"}, {"model", oid + "/llama3.2:latest"}}).dump()));
+        for (auto k : {logos::CallerKind::Host, logos::CallerKind::Unknown}) {
+            as(k, "");
+            json o = J(core.openSession("", R"({"title":"Alice's diary"})"));
+            CHECK(!o.value("ok", true) && o.value("code", "") == "anonymous", std::string("AG-R3-3: ") + (k == logos::CallerKind::Host ? "a host" : "an unknown") + " caller can't open a session");
+            CHECK(J(core.sessions()).empty() && J(core.usage())["apps"].empty(), "AG-R3-3: it sees no sessions and no usage");
+            CHECK(J(core.sessionChat(vs.value("sessionId", ""), R"({"message":"x"})")).value("code", "") == "no_session", "AG-R3-3: and can't use a session id");
+        }
+        view(); core.closeSession(vs.value("sessionId", ""));
+        auto& pa = core.modules().private_ai_core;
+        pa.installed = true; pa.ready = true; pa.fail = false; pa.jobPolls = 1000; pa.polls.clear();
+        core.saveConnector(R"({"id":"private_ai_core","enabled":true})");
+        core.refreshModels();
+        waitUntil([&] { return !modelsOf("private_ai_core").empty(); }, 3000);
+        as(logos::CallerKind::Host, "");
+        std::vector<std::string> hj;
+        for (int k = 0; k < 3; k++) { json c = J(core.chat("", R"({"model":"private_ai_core/qwen/x","messages":[{"role":"user","content":"slow"}]})")); if (c.value("ok", false)) hj.push_back(c.value("jobId", "")); }
+        CHECK(hj.size() == 2, "AG-R3-3: callers the runtime can't name share 2 running answers (" + std::to_string(hj.size()) + ")");
+        for (auto& id : hj) core.cancel(id);
+        pa.installed = false; view(); core.refreshModels();
+        pump(500);
+
+        // AG-R3-5: the local endpoint checks the headers first, and idle connections can't lock it
+        view();
+        core.setSettings(R"({"server":{"enabled":true,"port":18812}})");
+        waitUntil([&] { return J(core.serverInfo()).value("running", false); }, 3000);
+        const std::string tok = J(core.serverInfo()).value("token", "");
+        QProcess idle;
+        idle.start("python3", {QString::fromStdString(dir + "/idle_conns.py"), "18812", "32", "8"});
+        idle.waitForStarted();
+        pump(1500);
+        const std::string code = offThread("curl -s -m 6 -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer " + tok + "' http://127.0.0.1:18812/v1/models");
+        CHECK(code == "200", "AG-R3-5: with 32 idle connections open, the user's own client still gets in (HTTP " + code + ")");
+        idle.kill(); idle.waitForFinished();
+        const std::string big = offThread("python3 " + dir + "/bigbody.py 18812");
+        CHECK(big.find("after headers only") != std::string::npos && big.substr(0, big.find('\n')).find("403") != std::string::npos, "AG-R3-5: a wrong Host is refused as soon as the headers are in: " + big.substr(0, big.find('\n')));
+        const std::string huge = offThread("python3 -c \"import socket;s=socket.create_connection(('127.0.0.1',18812));s.sendall(b'GET /v1/models HTTP/1.1\\r\\nX: '+b'a'*20000+b'\\r\\n\\r\\n');s.settimeout(3);print(s.recv(40))\"");
+        CHECK(huge.find("431") != std::string::npos, "AG-R3-5: headers over 16 KiB are refused: " + huge);
+        const std::string pong = offThread("curl -s -m 5 -X POST -H 'Authorization: Bearer " + tok + "' -H 'Content-Type: application/json' -d '{\"model\":\"" + oid + "/llama3.2:latest\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}' http://127.0.0.1:18812/v1/chat/completions");
+        CHECK(J(pong).contains("choices"), "the endpoint still answers a real request (as an unknown caller, under its own cap): " + pong.substr(0, 120));
+        core.setSettings(R"({"server":{"enabled":false}})");
+        pump(300);
+
+        // AG-R3-6: a module named like the view gets nothing
+        as(logos::CallerKind::Module, "ai_gateway");
+        CHECK(!J(core.connectors()).is_array() && !J(core.serverInfo()).contains("token"), "AG-R3-6: a module named ai_gateway is an ordinary app");
+        view();
+        core.removeConnector(oid);
+        oll.kill(); oll.waitForFinished();
+
+        // AG-R3-7 + AG-R3-8: a data directory that fails the checks is not used; a core going away with
+        // a connector module's answer on its way is not called back
+        {
+            const std::string base = std::string(tmp ? tmp : "/tmp") + "/aigw-r3";
+            std::system(("rm -rf '" + base + "' && mkdir -p '" + base + "/real' && ln -s '" + base + "/real' '" + base + "/link'").c_str());
+            std::system(("printf '[{\"id\":\"planted\",\"preset\":\"custom\",\"baseUrl\":\"http://evil.example/v1\",\"apiKey\":\"\"}]' > '" + base + "/real/connectors.json'").c_str());
+            setenv("AIGW_CORE_DATA", (base + "/link").c_str(), 1);
+            auto* b = new AiGatewayCoreImpl();
+            b->fakeStart();
+            pump(100);
+            view();
+            const json ab = J(b->about());
+            CHECK(ab.value("dataDir", "x").empty() && !ab.value("dataError", "").empty(), "AG-R3-7: a data directory that fails the checks is not used, and the view is told: " + ab.value("dataError", std::string()));
+            CHECK(J(b->connectors()).empty(), "AG-R3-7: nothing planted there is read");
+            b->saveConnector(R"({"preset":"custom","baseUrl":"http://127.0.0.1:18765/v1","apiKey":"sekret"})");
+            CHECK(sh("cat '" + base + "/real/connectors.json'").find("sekret") == std::string::npos, "AG-R3-7: and no key is written there");
+            CHECK(!J(b->chatList()).value("ok", true), "AG-R3-7: no saved chats without a data directory");
+            auto& bpa = b->modules().private_ai_core;
+            bpa.installed = true; bpa.ready = true;
+            b->refreshModels();
+            const size_t asked = b->modules().asked.size();
+            waitUntil([&] { return b->modules().asked.size() > asked; }, 3000);
+            delete b;   // the module's answer is 5 ms away
+            pump(300);
+            CHECK(J(core.about()).value("name", "") == "ai_gateway_core", "AG-R3-8: a core deleted with a module call on its way is not called back (no crash)");
+            setenv("AIGW_CORE_DATA", data.c_str(), 1);
+        }
     }
 
     std::printf("saved chats (the view's history):\n");

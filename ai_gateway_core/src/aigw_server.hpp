@@ -3,8 +3,11 @@
 // 127.0.0.1 only, a Bearer token, GET /v1/models, POST /v1/chat/completions (streamed as SSE when the
 // request asks for it), GET /health. One request per connection (Connection: close). Basecamp ships
 // Qt Network but not Qt HttpServer, so this is a small QTcpServer.
+#include <deque>
 #include <memory>
 #include <string>
+#include <QPointer>
+#include <QTcpSocket>
 
 class QObject;
 class QTcpServer;
@@ -23,5 +26,6 @@ private:
     QTcpServer* m_srv;
     int m_port = 0;
     int m_open = 0;   // open connections (capped)
+    std::deque<QPointer<QTcpSocket>> m_waiting;   // connections whose headers haven't passed the checks yet, oldest first
 };
 }  // namespace aigw

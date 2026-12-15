@@ -20,6 +20,7 @@ class QObject;
 class QNetworkAccessManager;
 class QNetworkReply;
 namespace aigw { class LocalServer; }
+namespace logos { class LpClient; }
 
 class AiGatewayCoreImpl : public LogosModuleContext {
 public:
@@ -111,6 +112,10 @@ private:
     std::string tierFor(const json& connector, const json& modelEntry) const;
     std::string connectorCap(const json& connector) const;
     void fetchModels(const std::string& connectorId, const std::string& jobId);
+    void fetchOllamaTags(const std::string& connectorId);
+    bool remoteModel(const std::string& connectorId, const std::string& model) const;
+    // refreshModels without the caller check: the gateway's own start-up and timers have no caller
+    void refreshAll();
     void runChat(std::shared_ptr<Job> j, json body);
     void onChunk(std::shared_ptr<Job> j, const std::string& data);
     void finishJob(std::shared_ptr<Job> j, const std::string& state, const std::string& error);
@@ -147,5 +152,10 @@ private:
     QNetworkAccessManager* m_net = nullptr;
     aigw::LocalServer* m_server = nullptr;
     std::string m_serverError;
+    std::string m_dataError;   // why there is no data directory (nothing is read or saved then)
+    // connector modules' clients, one per module; members (not statics) so they go with this object (AG-R3-8)
+    std::map<std::string, std::unique_ptr<logos::LpClient>> m_clients;
+    // models a local runtime says run elsewhere (Ollama /api/tags remote_host): connectorId -> model ids
+    std::map<std::string, std::vector<std::string>> m_remoteModels;
     long m_seq = 0;
 };

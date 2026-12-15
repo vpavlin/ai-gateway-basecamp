@@ -33,6 +33,8 @@ Item {
     property var connectorList: []
     property var modelList: []
     property var settingsObj: ({})
+    // the core's own state: {dataError} when it has no private data directory (nothing is saved then)
+    property var aboutObj: ({})
     property var serverObj: ({})
     property var usageObj: ({})
     property var sessionList: []
@@ -139,6 +141,7 @@ Item {
         call("serverInfo", [], function (r) { var v = parse(r); if (v) serverObj = v })
         call("usage", [], function (r) { var v = parse(r); if (v) usageObj = v })
         call("sessions", [], function (r) { var v = parse(r); if (v) sessionList = v })
+        call("about", [], function (r) { var v = parse(r); if (v) aboutObj = v })
     }
     function bestModel(minTier) {
         var def = settingsObj.defaultModel || ""
@@ -579,6 +582,11 @@ Item {
                 ColumnLayout {
                     id: connCol; width: parent.width; spacing: 10
                     Text { textFormat: Text.PlainText; text: "Connectors"; color: root.cText; font.pixelSize: 18; font.bold: true }
+                    LogosNotice {
+                        visible: !!root.aboutObj.dataError; Layout.fillWidth: true; severity: LogosNotice.Warning
+                        title: "Nothing is being saved"
+                        message: "AI Gateway has no private folder to keep keys, settings and chats in (" + (root.aboutObj.dataError || "") + "). Everything set up now is gone when Basecamp restarts."
+                    }
                     Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec
                            text: "Where your AI runs. Local runtimes keep everything on this computer. Remote providers run the model elsewhere: they are hidden until you choose to see them, and the tier shows what each one promises. Keys stay on this computer and only ever go to their own provider." }
                     Repeater {
@@ -597,9 +605,13 @@ Item {
                                     Item { Layout.fillWidth: true }
                                     Btn { text: "Test"; onClicked: root.call("testConnector", [modelData.id], function () { root.toast("Testing " + modelData.name + "…") }) }
                                     Btn { visible: modelData.preset !== "module"; text: "Edit"; onClicked: { root.editId = modelData.id; root.editPreset = root.presetById(modelData.preset) } }
-                                    Btn { visible: modelData.preset !== "module" || !!modelData.removable; danger: true; text: "Remove"; onClicked: root.call("removeConnector", [modelData.id], function () { root.refresh() }) }
+                                    Btn { visible: modelData.preset === "module" && !!modelData.detected; text: "Use it"; onClicked: root.call("saveConnector", [JSON.stringify({ id: modelData.id, enabled: true })], function () { root.refresh() }) }
+                                    Btn { visible: modelData.preset !== "module" || !!modelData.removable; danger: true; text: modelData.preset === "module" && !modelData.fromPreset ? "Stop using" : "Remove"; onClicked: root.call("removeConnector", [modelData.id], function () { root.refresh() }) }
                                 }
                                 Text { textFormat: Text.PlainText; visible: modelData.preset !== "module"; color: root.cSec; font.pixelSize: 12; text: modelData.baseUrl + (modelData.hasKey ? "  ·  key " + modelData.apiKey : "") }
+                                // a connector module found installed: no app's prompt goes to it until the user says so
+                                Text { textFormat: Text.PlainText; visible: modelData.preset === "module" && !!modelData.detected; color: root.cWarn; font.pixelSize: 12; wrapMode: Text.Wrap; Layout.fillWidth: true
+                                       text: "Found installed on this computer (module " + (modelData.module || modelData.id) + "). Not used until you press Use it: only use modules you installed yourself and trust." }
                                 // a connector module (e.g. Private AI): set up in its own module and the wallet
                                 Text { textFormat: Text.PlainText; visible: modelData.preset === "module" && !!modelData.note; color: root.cSec; font.pixelSize: 12; wrapMode: Text.Wrap; Layout.fillWidth: true
                                        text: "Module " + (modelData.module || "") + ". " + (modelData.note || "") }
