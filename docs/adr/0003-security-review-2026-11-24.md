@@ -78,3 +78,16 @@ Also fixed: the start-up model refresh called the admin `refreshModels()`, which
 outside a call (no caller): connectors' models were read only once the view asked. The test SDK now gives
 code run from the event loop an Unknown caller, as the real one does, which is how this showed up.
 
+## Round 4 (core 0.2.8)
+
+| Finding | Decision |
+|---|---|
+| AG-R4-M1 | The allowlist dropped fields real clients need: `max_completion_tokens` (the only length cap reasoning models take), `reasoning_effort`, `parallel_tool_calls`, `logit_bias`, `logprobs`, `top_logprobs`, `top_k`, the legacy `functions` / `function_call`. They pass now. Any field not on the list is **refused by name** (`code: bad_request`, `fields`), never dropped silently: an app must learn that a limit it set isn't applied. `store`, `metadata`, `user`, `stream_options` stay the gateway's and are dropped quietly; `n` must be 1 (more would cost several answers for one job). The `stream_options` retry runs only when the 400/422 is about `stream_options`; any other refusal is the answer. |
+| AG-R4-M2 | The local endpoint answers `stream: true` as SSE in every case, a tool-call answer included (one chunk with `delta.tool_calls`, each with its `index`, then the real `finish_reason`, then `[DONE]`). The provider's `finish_reason` (`length`, `tool_calls`, ...) is kept on the job and passed on, also in `job()`; it was always `stop`. |
+| AG-R4-L1 | `<owner>_core` is not a name Basecamp reserves, so it no longer owns anything. A session is used by its owner and `<owner>_backend` (reserved); a session the view opened for an intent is also bound to the first named module that uses it (the requester's core: only the requester gets the id). Others don't see it in `sessions()` either. A session an app opened itself is never bound by another module. |
+| AG-R4-L2 | An Ollama connector's models are standard until `/api/tags` for the same address has answered as Ollama (a `models` list); then local models are local again. Fail closed, not open. |
+| AG-R4-L3 | Session history is trimmed in whole exchanges (from a user turn), and what is sent starts at a user turn, so a tool result is never sent without the call it answers. |
+| AG-R4-L4 | Callers the runtime can't name are `<host>` / `<unknown>` (names no module can have) and share ONE cap of 2 running answers. Modules called `basecamp` or `unknown` are ordinary apps. |
+| AG-R4-L5 | Local endpoint, connection flood: before choosing whom to push out, what waiting connections sent is read (a client whose headers arrived passes the checks and stops waiting); the oldest connection that has sent nothing goes first, and one that has started sending is pushed out only after 0.5 s. Tested: 30/30 requests of the token holder answered under a 4-thread connection flood. |
+| nit | A chunked request body gets 411 "send a Content-Length" instead of "the body isn't JSON". |
+| also | A busy refusal on the local endpoint is HTTP 429 (was 400). |

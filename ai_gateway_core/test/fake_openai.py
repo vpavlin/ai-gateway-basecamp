@@ -15,6 +15,10 @@ class H(BaseHTTPRequestHandler):
             self.wfile.write(b'{"error":{"message":"bad key"}}'); return False
         return True
     def do_GET(self):
+        if self.path.rstrip("/").endswith("/api/tags"):   # as Ollama answers it (no key): every model runs here
+            b = json.dumps({"models": [{"name": "echo", "model": "echo"}]}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers()
+            self.wfile.write(b); return
         if not self.authed(): return
         if self.path.rstrip("/").endswith("/models"):
             body = {"object": "list", "data": [

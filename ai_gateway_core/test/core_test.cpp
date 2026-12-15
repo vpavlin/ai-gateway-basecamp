@@ -1,5 +1,7 @@
 // ai_gateway_core end-to-end test: the REAL core (ai_gateway_core_impl.cpp + aigw_server.cpp) against a fake
 // OpenAI-compatible provider (fake_openai.py), outside nix/Basecamp. Run with test/run-tests.sh.
+#include <sstream>
+#include <fstream>
 #include "logos_caller.h"
 #include "ai_gateway_core_impl.h"
 
@@ -547,7 +549,7 @@ int main(int argc, char** argv) {
         pump(300);
         // AG-R2-8: an app doesn't learn where the keys are
         as(logos::CallerKind::Module, "some_app");
-        CHECK(!J(core.about()).contains("dataDir") && J(core.about()).value("version", "") == "0.2.7", "AG-R2-8: about() gives an app the version, not the data directory");
+        CHECK(!J(core.about()).contains("dataDir") && J(core.about()).value("version", "") == "0.2.8", "AG-R2-8: about() gives an app the version, not the data directory");
         view();
         CHECK(J(core.about()).contains("dataDir"), "the view still sees it");
     }
@@ -571,6 +573,7 @@ int main(int argc, char** argv) {
         const std::string oid = J(core.saveConnector(R"({"preset":"ollama","baseUrl":"http://127.0.0.1:18811/v1"})")).value("id", "");
         CHECK(waitUntil([&] { return modelsOf(oid).size() == 5 && modelById(oid + "/borrowed:latest").value("privacy", "") == "standard"; }, 5000), "the Ollama connector lists its models");
         // AG-R3-2: cloud models are not on this device
+        CHECK(waitUntil([&] { return modelById(oid + "/llama3.2:latest").value("privacy", "") == "local"; }, 5000), "AG-R4-L2: once /api/tags answered, a model Ollama runs here is local");
         const json local = modelById(oid + "/llama3.2:latest"), cloud1 = modelById(oid + "/gpt-oss:120b-cloud"), cloud2 = modelById(oid + "/glm-4.6:cloud"), borrowed = modelById(oid + "/borrowed:latest");
         CHECK(local.value("privacy", "") == "local" && local.value("verified", false), "AG-R3-2: a model Ollama runs here is local and verified");
         CHECK(cloud1.value("privacy", "") == "standard" && !cloud1.value("verified", true) && cloud2.value("privacy", "") == "standard" && !cloud2.value("verified", true), "AG-R3-2: Ollama's -cloud / :cloud models are standard, not verified");
@@ -580,7 +583,7 @@ int main(int argc, char** argv) {
         CHECK(!lc.value("ok", true), "AG-R3-2: an app asking for local is never routed to a cloud model: " + lc.value("error", std::string()));
         // AG-R3-4: only the answer's own fields go to the provider
         std::system(("rm -f '" + olog + "'").c_str());
-        json fc = J(core.chat("", R"({"model":")" + oid + R"(/llama3.2:latest","n":8,"store":true,"metadata":{"a":1},"user":"u1","stream_options":{"include_usage":false},"temperature":0.2,"stop":["x"],"messages":[{"role":"user","content":"hi"}]})"));
+        json fc = J(core.chat("", R"({"model":")" + oid + R"(/llama3.2:latest","n":1,"store":true,"metadata":{"a":1},"user":"u1","stream_options":{"include_usage":false},"temperature":0.2,"stop":["x"],"messages":[{"role":"user","content":"hi"}]})"));
         CHECK(fc.value("ok", false) && waitUntil([&] { return J(core.job(fc.value("jobId", ""))).value("state", "") != "running"; }, 5000), "a chat with extra fields runs");
         const json sent = J(sh("head -n 1 '" + olog + "'"));
         CHECK(sent.is_object() && !sent.contains("n") && !sent.contains("store") && !sent.contains("metadata") && !sent.contains("user"), "AG-R3-4: n, store, metadata and user never reach the provider: " + sent.dump().substr(0, 300));
@@ -700,6 +703,156 @@ int main(int argc, char** argv) {
             CHECK(J(core.about()).value("name", "") == "ai_gateway_core", "AG-R3-8: a core deleted with a module call on its way is not called back (no crash)");
             setenv("AIGW_CORE_DATA", data.c_str(), 1);
         }
+    }
+
+    std::printf("round 4 (audit AG-R4):\n");
+    {
+        auto& who = logos::fakeCaller();
+        auto as = [&](logos::CallerKind k, const std::string& n) { who.kind = k; who.name = n; };
+        auto view = [&] { as(logos::CallerKind::Module, "ai_gateway_backend"); };
+        auto modelById = [&](const std::string& id) { for (auto& m : J(core.models())) if (m.value("id", "") == id) return m; return json(); };
+        auto offThread = [&](const std::string& cmd) { std::string out; bool done = false; QThread* th = QThread::create([&] { out = sh(cmd); done = true; }); th->start(); waitUntil([&] { return done; }, 90000); th->wait(); delete th; return out; };
+        auto finished = [&](const json& c) { return c.value("ok", false) && waitUntil([&] { return J(core.job(c.value("jobId", ""))).value("state", "") != "running"; }, 5000); };
+        const std::string clog = std::string(tmp ? tmp : "/tmp") + "/aigw-capture.log";
+        auto lines = [&] { std::vector<json> out; std::istringstream in(sh("cat '" + clog + "' 2>/dev/null")); std::string l; while (std::getline(in, l)) if (!l.empty()) { try { out.push_back(json::parse(l)); } catch (...) {} } return out; };
+        std::system(("rm -f '" + clog + "'").c_str());
+        QProcess cap;
+        cap.start("python3", {QString::fromStdString(dir + "/fake_capture.py"), "18821", QString::fromStdString(clog)});
+        cap.waitForStarted();
+        pump(700);
+        view();
+        const std::string cid = J(core.saveConnector(R"({"preset":"custom","name":"capture","baseUrl":"http://127.0.0.1:18821/v1"})")).value("id", "");
+        CHECK(waitUntil([&] { return !modelById(cid + "/m1").is_null(); }, 5000), "the capture provider lists its models");
+        const std::string m1 = cid + "/m1";
+
+        // M1: the fields reasoning models and tool clients need reach the provider
+        as(logos::CallerKind::Module, "some_app");
+        json a = J(core.chat("", json({{"model", m1}, {"max_completion_tokens", 50}, {"reasoning_effort", "low"}, {"logprobs", true}, {"top_logprobs", 2}, {"top_k", 5},
+                                       {"logit_bias", {{"50256", -100}}}, {"messages", json::array({json({{"role", "user"}, {"content", "x"}})})}}).dump()));
+        CHECK(finished(a), "AG-R4-M1: a chat with max_completion_tokens / reasoning_effort runs: " + a.dump().substr(0, 200));
+        json sent = lines().empty() ? json() : lines().back();
+        CHECK(sent.value("max_completion_tokens", 0) == 50 && sent.value("reasoning_effort", "") == "low" && sent.value("logprobs", false) && sent.value("top_logprobs", 0) == 2 && sent.value("top_k", 0) == 5 && sent.contains("logit_bias"),
+              "AG-R4-M1: max_completion_tokens, reasoning_effort, logprobs, top_logprobs, top_k, logit_bias reach the provider: " + sent.dump().substr(0, 300));
+        json b = J(core.chat("", json({{"model", m1}, {"parallel_tool_calls", false}, {"tools", json::array({json({{"type", "function"}, {"function", {{"name", "f"}, {"parameters", {{"type", "object"}}}}}})})},
+                                       {"messages", json::array({json({{"role", "user"}, {"content", "x"}})})}}).dump()));
+        CHECK(finished(b), "a tool chat runs");
+        sent = lines().back();
+        CHECK(sent.contains("parallel_tool_calls") && sent["parallel_tool_calls"] == false && sent.contains("tools"), "AG-R4-M1: parallel_tool_calls reaches the provider");
+        CHECK(J(core.job(b.value("jobId", ""))).value("finishReason", "") == "tool_calls", "AG-R4-M2: the job reports the provider's finish_reason (tool_calls)");
+        json f = J(core.chat("", json({{"model", m1}, {"functions", json::array({json({{"name", "f"}, {"parameters", {{"type", "object"}}}})})}, {"function_call", "auto"},
+                                       {"messages", json::array({json({{"role", "user"}, {"content", "x"}})})}}).dump()));
+        CHECK(finished(f), "a legacy function-call chat runs");
+        sent = lines().back();
+        CHECK(sent.contains("functions") && sent.value("function_call", "") == "auto" && sent.value("stream", true) == false, "AG-R4-M1: functions / function_call reach the provider, asked whole");
+        CHECK(J(core.job(f.value("jobId", "")))["message"].contains("function_call"), "AG-R4-M1: the function call comes back to the app");
+        json u = J(core.chat("", json({{"model", m1}, {"service_tier", "priority"}, {"modalities", json::array({"text"})}, {"messages", json::array({json({{"role", "user"}, {"content", "x"}})})}}).dump()));
+        CHECK(!u.value("ok", true) && u.value("code", "") == "bad_request" && u["fields"].size() == 2 && u.value("error", "").find("service_tier") != std::string::npos,
+              "AG-R4-M1: a field the gateway doesn't pass on is refused by name, never dropped silently: " + u.dump().substr(0, 200));
+        json n8 = J(core.chat("", json({{"model", m1}, {"n", 8}, {"messages", json::array({json({{"role", "user"}, {"content", "x"}})})}}).dump()));
+        CHECK(!n8.value("ok", true) && n8.value("code", "") == "bad_request", "AG-R4-M1: n > 1 is refused (one answer per request)");
+        // the stream_options retry only for a refusal about stream_options
+        const size_t before = lines().size();
+        json e4 = J(core.chat("", json({{"model", cid + "/m400"}, {"max_tokens", 10}, {"messages", json::array({json({{"role", "user"}, {"content", "x"}})})}}).dump()));
+        CHECK(finished(e4), "a refused chat ends");
+        pump(300);
+        CHECK(lines().size() == before + 1 && J(core.job(e4.value("jobId", ""))).value("error", "").find("max_completion_tokens") != std::string::npos,
+              "AG-R4-M1: a 400 that isn't about stream_options is not sent again (" + std::to_string(lines().size() - before) + " requests)");
+
+        // M2 + nit: the local endpoint as an OpenAI SDK sees it
+        view();
+        core.setSettings(R"({"server":{"enabled":true,"port":18822}})");
+        waitUntil([&] { return J(core.serverInfo()).value("running", false); }, 3000);
+        const std::string tok = J(core.serverInfo()).value("token", "");
+        auto post = [&](const json& body) {
+            const std::string bf = std::string(tmp ? tmp : "/tmp") + "/aigw-r4-body.json";
+            { std::ofstream o(bf); o << body.dump(); }
+            return offThread("curl -s -i -m 10 -X POST -H 'Authorization: Bearer " + tok + "' -H 'Content-Type: application/json' --data-binary @" + bf + " http://127.0.0.1:18822/v1/chat/completions");
+        };
+        const json tools = json::array({json({{"type", "function"}, {"function", {{"name", "f"}, {"parameters", {{"type", "object"}}}}}})});
+        const std::string st = post(json({{"model", m1}, {"stream", true}, {"tools", tools}, {"messages", json::array({json({{"role", "user"}, {"content", "x"}})})}}));
+        CHECK(st.find("text/event-stream") != std::string::npos && st.find("\"tool_calls\":[{") != std::string::npos && st.find("\"index\":0") != std::string::npos &&
+              st.find("\"finish_reason\":\"tool_calls\"") != std::string::npos && st.find("data: [DONE]") != std::string::npos,
+              "AG-R4-M2: stream + tools is answered as SSE with delta.tool_calls and finish_reason tool_calls: " + st.substr(st.find("\r\n\r\n") == std::string::npos ? 0 : st.find("\r\n\r\n"), 400));
+        const std::string nl = post(json({{"model", m1}, {"messages", json::array({json({{"role", "user"}, {"content", "x"}})})}}));
+        CHECK(nl.find("\"finish_reason\":\"length\"") != std::string::npos, "AG-R4-M2: a whole answer keeps the provider's finish_reason (length)");
+        const std::string sl = post(json({{"model", m1}, {"stream", true}, {"messages", json::array({json({{"role", "user"}, {"content", "x"}})})}}));
+        CHECK(sl.find("\"finish_reason\":\"length\"") != std::string::npos && sl.find("\"content\":\"he") != std::string::npos, "AG-R4-M2: a streamed answer keeps it too");
+        const std::string ch = offThread("python3 -c \"import socket;s=socket.create_connection(('127.0.0.1',18822));s.sendall(b'POST /v1/chat/completions HTTP/1.1\\r\\nHost: 127.0.0.1:18822\\r\\nAuthorization: Bearer " + tok + "\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n5\\r\\nhello\\r\\n0\\r\\n\\r\\n');s.settimeout(3);print(s.recv(200))\"");
+        CHECK(ch.find("411") != std::string::npos && ch.find("chunked") != std::string::npos, "AG-R4-nit: a chunked body gets a clear 411: " + ch.substr(0, 120));
+        // L5: a flood of token-less connections doesn't push out the token holder's requests
+        const std::string fl = offThread("python3 " + dir + "/flood.py 18822 " + tok + " 30");
+        CHECK(fl.find("ok=30 fail=0") != std::string::npos, "AG-R4-L5: under a connection flood every request of the token holder is answered: " + fl);
+        core.setSettings(R"({"server":{"enabled":false}})");
+        pump(300);
+
+        // L1: who may use a session the view opened for an intent's requester
+        view();
+        json so = J(core.openSession("notes", json({{"title", "secret plans"}, {"model", m1}}).dump()));
+        const std::string sid = so.value("sessionId", "");
+        as(logos::CallerKind::Module, "notes_core");   // a squatter: Basecamp doesn't reserve <app>_core
+        bool seen = false; for (auto& x : J(core.sessions())) if (x.value("title", "") == "secret plans") seen = true;
+        CHECK(!seen, "AG-R4-L1: a module named <owner>_core doesn't see the requester's sessions");
+        as(logos::CallerKind::Module, "notes_engine");   // the requester's real core (any name): it got the id
+        CHECK(J(core.sessionChat(sid, R"({"message":"hi"})")).value("ok", false), "AG-R4-L1: the first module to use the session (the requester's core) can");
+        pump(500);
+        seen = false; for (auto& x : J(core.sessions())) if (x.value("title", "") == "secret plans") seen = true;
+        CHECK(seen, "AG-R4-L1: and from then on lists it");
+        as(logos::CallerKind::Module, "notes_core");
+        CHECK(J(core.sessionChat(sid, R"({"message":"x"})")).value("code", "") == "no_session", "AG-R4-L1: then no other module can, <owner>_core included");
+        as(logos::CallerKind::Module, "notes_backend");
+        CHECK(J(core.sessionChat(sid, R"({"message":"again"})")).value("ok", false), "AG-R4-L1: <owner>_backend (reserved by Basecamp) always can");
+        pump(500);
+        as(logos::CallerKind::Module, "app_x");
+        json ox = J(core.openSession("", json({{"title", "x"}, {"model", m1}}).dump()));
+        as(logos::CallerKind::Module, "app_x_core");
+        CHECK(J(core.sessionChat(ox.value("sessionId", ""), R"({"message":"x"})")).value("code", "") == "no_session", "AG-R4-L1: a session an app opened itself is not bound by anyone else");
+        as(logos::CallerKind::Module, "app_x"); core.closeSession(ox.value("sessionId", ""));
+        view(); core.closeSession(sid);
+
+        // L3: history trimmed in whole exchanges: a tool result never goes without its call
+        as(logos::CallerKind::Module, "tooly");
+        json ts = J(core.openSession("", json({{"title", "t"}, {"model", m1}}).dump()));
+        const std::string tsid = ts.value("sessionId", "");
+        auto turn = [&](const json& t) { json r = J(core.sessionChat(tsid, t.dump())); finished(r); pump(100); return r; };
+        turn(json({{"message", "call the tool"}, {"tools", tools}}));
+        turn(json({{"messages", json::array({json({{"role", "tool"}, {"tool_call_id", "c1"}, {"content", std::string(400, 'r')}})})}}));
+        turn(json({{"message", "next"}, {"historyChars", 300}}));
+        sent = lines().back();
+        std::string firstRole;
+        for (auto& m : sent["messages"]) if (m.value("role", "") != "system") { firstRole = m.value("role", ""); break; }
+        CHECK(firstRole == "user", "AG-R4-L3: the history sent starts at an exchange's user turn, never at a tool result or a cut answer (" + firstRole + ")");
+        core.closeSession(tsid);
+
+        // L2: an Ollama connector whose /api/tags isn't Ollama's keeps its models standard
+        view();
+        const std::string oid = J(core.saveConnector(R"({"preset":"ollama","baseUrl":"http://127.0.0.1:18821/v1"})")).value("id", "");
+        waitUntil([&] { return !modelById(oid + "/m1").is_null(); }, 5000);
+        pump(800);
+        CHECK(modelById(oid + "/m1").value("privacy", "") == "standard" && !modelById(oid + "/m1").value("verified", true), "AG-R4-L2: until /api/tags has answered as Ollama, no model is 'on this device'");
+        core.removeConnector(oid);
+
+        // L4: apps the runtime can't name share one cap; a module named like them doesn't
+        auto& pa = core.modules().private_ai_core;
+        pa.installed = true; pa.ready = true; pa.fail = false; pa.jobPolls = 1000; pa.polls.clear();
+        core.saveConnector(R"({"id":"private_ai_core","enabled":true})");
+        core.refreshModels();
+        waitUntil([&] { for (auto& m : J(core.models())) if (m.value("connector", "") == "private_ai_core") return true; return false; }, 3000);
+        std::vector<std::string> run;
+        auto slow = [&] { json c = J(core.chat("", R"({"model":"private_ai_core/qwen/x","messages":[{"role":"user","content":"slow"}]})")); if (c.value("ok", false)) run.push_back(c.value("jobId", "")); return c.value("ok", false); };
+        as(logos::CallerKind::Host, ""); bool h1 = slow();
+        as(logos::CallerKind::Unknown, ""); bool u1 = slow(); bool u2 = slow();
+        CHECK(h1 && u1 && !u2, "AG-R4-L4: a host and an unknown caller share ONE cap of 2");
+        as(logos::CallerKind::Module, "unknown"); bool m1ok = slow();
+        as(logos::CallerKind::Module, "basecamp"); bool m2ok = slow();
+        CHECK(m1ok && m2ok, "AG-R4-L4: modules named unknown / basecamp have their own caps, not the anonymous one");
+        as(logos::CallerKind::Module, "unknown");
+        CHECK(J(core.usage())["apps"].contains("unknown") && !J(core.usage())["apps"].contains("<unknown>"), "AG-R4-L4: and their usage is theirs alone: " + J(core.usage())["apps"].dump().substr(0, 200));
+        view();
+        for (auto& id : run) core.cancel(id);
+        pa.installed = false; core.refreshModels();
+        core.removeConnector(cid);
+        cap.kill(); cap.waitForFinished();
+        pump(500);
     }
 
     std::printf("saved chats (the view's history):\n");

@@ -96,10 +96,14 @@ logos.request("ai.ask", { prompt: "Summarize this in three bullet points", conte
 
 - `chat(caller, requestJson)` → `{ok, jobId, model, privacy}`. `requestJson` is an OpenAI chat request
   plus optional `connector` and `minPrivacy`. Only the fields about the answer reach the provider:
-  `messages`, `temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `presence_penalty`,
-  `frequency_penalty`, `response_format`, `tools`, `tool_choice`. One answer per request (`n` is not passed);
-  `store`, `metadata`, `user` and `stream_options` are the gateway's.
-- Read the answer with `job(jobId)`: `{state: running|done|error|cancelled, text, usage}`.
+  `messages`, `temperature`, `top_p`, `top_k`, `max_tokens`, `max_completion_tokens`, `stop`, `seed`,
+  `presence_penalty`, `frequency_penalty`, `logit_bias`, `logprobs`, `top_logprobs`, `response_format`,
+  `tools`, `tool_choice`, `parallel_tool_calls`, `reasoning_effort`, and the legacy `functions` /
+  `function_call`. `store`, `metadata`, `user` and `stream_options` are the gateway's: whatever you send
+  there is dropped. One answer per request: `n` may only be 1. Any other field is refused with
+  `{ok: false, code: "bad_request", fields: [...]}`, never dropped silently.
+- Read the answer with `job(jobId)`: `{state: running|done|error|cancelled, text, usage, finishReason}`
+  (`finishReason` is the provider's: `stop`, `length`, `tool_calls`, ...).
   - Keep `jobId` to yourself: it is what lets you read the answer.
   - `jobUpdate(watchId, {id, state})` events only say that something changed. Every module can see events,
     so they carry no text; react to one by calling `job(jobId)`.
@@ -114,8 +118,9 @@ Basecamp, so a per-message `ai.chat` means a dialog per message. Instead (ADR 00
 1. Ask once with `logos.request("ai.session", { title, purpose, system, document, minPrivacy }, cb)`.
    The user allows it and picks the model; `res.data` is `{sessionId, model, connector, privacy}`.
 2. Send each turn from your **core** (or backend) module. The session belongs to your app's name as
-   Basecamp gave it to the intent (your view, e.g. `fileverse`); turns are accepted from that name and
-   from `<name>_core` and `<name>_backend`. Declare `"optional_dependencies": ["ai_gateway_core"]`, then
+   Basecamp gave it to the intent (your view, e.g. `fileverse`). Turns are accepted from that name, from
+   `<name>_backend` (a name Basecamp reserves for your app), and from the one module that uses the session
+   first: your core, whatever it is called, is bound to it then (only your app gets the session id). Declare `"optional_dependencies": ["ai_gateway_core"]`, then
    call `sessionChat(sessionId, {"message": "…", "document": "<only when it changed>"})` →
    `{ok, jobId}`.
    - The gateway keeps the history and the latest document. Send only what is new.
@@ -139,7 +144,9 @@ The document can be up to 1 MB through `sessionChat`, but only 64 KB through the
 
 **From outside Basecamp: the local endpoint.** Enable it in Settings. Point any OpenAI client at
 `http://127.0.0.1:11500/v1` with the token shown there. It supports `/v1/models` and
-`/v1/chat/completions`, streaming included.
+`/v1/chat/completions`, streaming included: a request with `stream: true` is always answered as SSE, tool
+calls included (`delta.tool_calls`), with the provider's own `finish_reason`. Bodies need a
+`Content-Length` (chunked bodies get 411).
 
 ## Build and test
 

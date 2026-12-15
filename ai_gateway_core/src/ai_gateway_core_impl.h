@@ -113,6 +113,7 @@ private:
     std::string connectorCap(const json& connector) const;
     void fetchModels(const std::string& connectorId, const std::string& jobId);
     void fetchOllamaTags(const std::string& connectorId);
+    bool mayUseSession(Session& se, const std::string& me, bool bind);
     bool remoteModel(const std::string& connectorId, const std::string& model) const;
     // refreshModels without the caller check: the gateway's own start-up and timers have no caller
     void refreshAll();
@@ -157,5 +158,6 @@ private:
     std::map<std::string, std::unique_ptr<logos::LpClient>> m_clients;
     // models a local runtime says run elsewhere (Ollama /api/tags remote_host): connectorId -> model ids
     std::map<std::string, std::vector<std::string>> m_remoteModels;
+    std::map<std::string, std::string> m_tagsOk;   // ollama connectors whose /api/tags answered: id -> the address asked (AG-R4-L2)
     long m_seq = 0;
 };

@@ -6,6 +6,7 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTimer>
+#include <QDateTime>
 
 #include <algorithm>
 #include <cctype>
@@ -21,6 +22,7 @@ constexpr size_t kMaxHeader = 16u << 10;     // request line + headers
 constexpr int kMaxConnections = 32;          // a same-user process can't exhaust file descriptors
 constexpr int kHeaderTimeoutMs = 5000;       // the headers must arrive within 5 s
 constexpr int kReadTimeoutMs = 30000;        // the whole request within 30 s (no slowloris)
+constexpr qint64 kMinEvictAgeMs = 500;       // a connection this young may still be sending its headers (AG-R4-L5)
 
 std::string lower(std::string s) { std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); }); return s; }
 void send(QTcpSocket* s, int status, const char* reason, const std::string& ctype, const std::string& body) {
@@ -67,18 +69,30 @@ bool LocalServer::start(int port, std::string& error) {
 // is taken, the oldest waiting connection makes room: idle or half-sent connections (anyone on this
 // computer can open them, no token needed) can't lock out the user's own client (AG-R3-5). Connections
 // that passed the checks hold the token and are never pushed out.
+// What the waiting connections have already sent is read first (a client that sent its headers in the
+// same burst passes the checks and stops waiting). Then the oldest connection that has sent nothing goes;
+// one that has started sending is pushed out only once it is older than kMinEvictAgeMs. A burst of new,
+// silent connections can't push out the user's own request (AG-R4-L5).
 void LocalServer::accept() {
     while (QTcpSocket* s = m_srv->nextPendingConnection()) {
         if (m_open >= kMaxConnections) {
+            // read what the waiting connections have sent: the ones that pass the checks stop waiting
+            const auto waiting = m_waiting;
+            for (const auto& w : waiting) if (w.sock && (w.sock->bytesAvailable() > 0 || w.sock->waitForReadyRead(0))) emit w.sock->readyRead();
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
             QTcpSocket* oldest = nullptr;
-            while (!m_waiting.empty() && !oldest) { oldest = m_waiting.front(); m_waiting.pop_front(); }
-            if (!oldest) { s->abort(); s->deleteLater(); continue; }
+            for (auto it = m_waiting.begin(); it != m_waiting.end();) {
+                if (!it->sock) { it = m_waiting.erase(it); continue; }
+                if (!it->sock->property("aigwGot").toBool() || now - it->since >= kMinEvictAgeMs) { oldest = it->sock; m_waiting.erase(it); break; }
+                ++it;
+            }
+            if (!oldest) { s->abort(); s->deleteLater(); continue; }   // every slot is a young, sending client: the newcomer waits its turn
             oldest->abort();
             oldest->deleteLater();
         }
         m_open++;
         QObject::connect(s, &QObject::destroyed, m_srv, [this] { m_open--; });
-        m_waiting.push_back(QPointer<QTcpSocket>(s));
+        m_waiting.push_back(Waiting{QPointer<QTcpSocket>(s), QDateTime::currentMSecsSinceEpoch()});
         auto buf = std::make_shared<std::string>();
         auto handled = std::make_shared<bool>(false);
         auto admitted = std::make_shared<bool>(false);   // headers checked: Host, Origin, token
@@ -86,12 +100,14 @@ void LocalServer::accept() {
         auto hdrEndAt = std::make_shared<size_t>(std::string::npos);
         auto contentLength = std::make_shared<size_t>(0);
         auto method = std::make_shared<std::string>(), path = std::make_shared<std::string>();
+        auto chunked = std::make_shared<bool>(false);
         QObject::connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
         QTimer::singleShot(kHeaderTimeoutMs, s, [s, handled, admitted] { if (!*handled && !*admitted) { *handled = true; s->abort(); s->deleteLater(); } });
         QTimer::singleShot(kReadTimeoutMs, s, [s, handled] { if (!*handled) { *handled = true; s->abort(); s->deleteLater(); } });
-        auto onRead = [this, s, buf, handled, admitted, scanned, hdrEndAt, contentLength, method, path] {
+        auto onRead = [this, s, buf, handled, admitted, scanned, hdrEndAt, contentLength, method, path, chunked] {
             if (*handled) { s->readAll(); return; }
             const QByteArray in = s->readAll();
+            if (!in.isEmpty() && !s->property("aigwGot").toBool()) s->setProperty("aigwGot", true);
             buf->append(in.constData(), (size_t)in.size());
             if (*hdrEndAt == std::string::npos) {
                 // look for the end of the headers in what is new only (and the 3 bytes before it)
@@ -129,6 +145,7 @@ void LocalServer::accept() {
                     if (k == "authorization") auth = v;
                     if (k == "host") host = lower(v);
                     if (k == "origin") origin = v;
+                    if (k == "transfer-encoding" && lower(v).find("chunked") != std::string::npos) *chunked = true;
                 }
                 pos = e + 2;
             }
@@ -143,10 +160,11 @@ void LocalServer::accept() {
             // every other route needs the token
             const std::string bearer = auth.rfind("Bearer ", 0) == 0 ? auth.substr(7) : "";
             if (!m_core->checkServerToken(bearer)) { *handled = true; sendError(s, 401, "Unauthorized", "missing or wrong token (AI Gateway -> Settings -> Local endpoint)", "invalid_api_key"); return; }
+            if (*chunked) { *handled = true; sendError(s, 411, "Length Required", "chunked request bodies aren't supported: send the body with a Content-Length", "invalid_request_error"); return; }
             if (cl > kMaxRequest) { *handled = true; sendError(s, 413, "Payload Too Large", "request too large", "invalid_request_error"); return; }
             *contentLength = cl;
             *admitted = true;
-            for (auto it = m_waiting.begin(); it != m_waiting.end(); ++it) if (*it == s) { m_waiting.erase(it); break; }
+            for (auto it = m_waiting.begin(); it != m_waiting.end(); ++it) if (it->sock == s) { m_waiting.erase(it); break; }
             }
             if (buf->size() > hdrEnd + 4 + kMaxRequest) { *handled = true; sendError(s, 413, "Payload Too Large", "request too large", "invalid_request_error"); return; }
             if (buf->size() < hdrEnd + 4 + *contentLength) return;   // wait for the body
@@ -165,33 +183,50 @@ void LocalServer::accept() {
                 json req;
                 try { req = json::parse(body); } catch (...) { sendError(s, 400, "Bad Request", "the body isn't JSON", "invalid_request_error"); return; }
                 if (!req.is_object()) { sendError(s, 400, "Bad Request", "the body must be a JSON object", "invalid_request_error"); return; }
-                // only a real boolean; a request with tools is answered whole (the core doesn't stream tool calls)
-                const bool hasTools = req.contains("tools") && req["tools"].is_array() && !req["tools"].empty();
-                const bool stream = req.contains("stream") && req["stream"].is_boolean() && req["stream"].get<bool>() && !hasTools;
+                // only a real boolean. A stream is asked for: the answer comes as SSE, also when the core gets it
+                // whole (tool calls); an OpenAI client in stream mode reads nothing else (AG-R4-M2)
+                const bool stream = req.contains("stream") && req["stream"].is_boolean() && req["stream"].get<bool>();
                 QPointer<QTcpSocket> sock(s);
                 auto started = std::make_shared<bool>(false);
+                auto sentText = std::make_shared<bool>(false);
                 auto jid = std::make_shared<std::string>();
                 auto modelName = std::make_shared<std::string>();
                 // updates arrive on the module thread (the socket's thread)
-                auto sink = [sock, stream, started, jid, modelName](const json& up) {
+                auto sink = [sock, stream, started, sentText, jid, modelName](const json& up) {
                     if (!sock) return;
                     const std::string state = up.value("state", "");
+                    const std::string finish = up.contains("finishReason") && up["finishReason"].is_string() ? up["finishReason"].get<std::string>() : std::string("stop");
                     if (stream) {
+                        auto write = [&](const json& delta, const json& fin) {
+                            const std::string d = "data: " + chunkObj(*jid, *modelName, delta, fin).dump() + "\n\n";
+                            sock->write(d.data(), (qint64)d.size());
+                        };
                         if (!*started) {
                             *started = true;
                             const std::string h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
                             sock->write(h.data(), (qint64)h.size());
-                            const std::string first = "data: " + chunkObj(*jid, *modelName, json({{"role", "assistant"}, {"content", ""}}), nullptr).dump() + "\n\n";
-                            sock->write(first.data(), (qint64)first.size());
+                            write(json({{"role", "assistant"}, {"content", ""}}), nullptr);
                         }
                         if (up.contains("delta") && up["delta"].is_string() && !up["delta"].get<std::string>().empty()) {
-                            const std::string d = "data: " + chunkObj(*jid, *modelName, json({{"content", up["delta"]}}), nullptr).dump() + "\n\n";
-                            sock->write(d.data(), (qint64)d.size());
+                            write(json({{"content", up["delta"]}}), nullptr);
+                            *sentText = true;
                         }
                         if (state == "done" || state == "error" || state == "cancelled") {
+                            if (state == "done") {
+                                // an answer the core got whole: its text, then its tool calls, as chunks
+                                if (!*sentText && up.contains("text") && up["text"].is_string() && !up["text"].get<std::string>().empty())
+                                    write(json({{"content", up["text"]}}), nullptr);
+                                const json msg = up.contains("message") && up["message"].is_object() ? up["message"] : json::object();
+                                if (msg.contains("tool_calls") && msg["tool_calls"].is_array() && !msg["tool_calls"].empty()) {
+                                    json calls = json::array(); int i = 0;
+                                    for (json c : msg["tool_calls"]) { if (!c.is_object()) continue; if (!c.contains("index")) c["index"] = i; i++; calls.push_back(c); }
+                                    write(json({{"tool_calls", calls}}), nullptr);
+                                }
+                                if (msg.contains("function_call") && msg["function_call"].is_object()) write(json({{"function_call", msg["function_call"]}}), nullptr);
+                            }
                             std::string tail;
                             if (state == "error") tail += "data: " + json({{"error", {{"message", up.value("error", "")}, {"type", "upstream_error"}}}}).dump() + "\n\n";
-                            json last = chunkObj(*jid, *modelName, json::object(), state == "done" ? json("stop") : json("error"));
+                            json last = chunkObj(*jid, *modelName, json::object(), state == "done" ? json(finish) : json("error"));
                             if (up.contains("usage")) last["usage"] = up["usage"];
                             tail += "data: " + last.dump() + "\n\ndata: [DONE]\n\n";
                             sock->write(tail.data(), (qint64)tail.size());
@@ -202,7 +237,7 @@ void LocalServer::accept() {
                     if (state == "done") {
                         json msg = up.contains("message") && up["message"].is_object() ? up["message"] : json({{"role", "assistant"}, {"content", up.value("text", "")}});
                         json resp = {{"id", *jid}, {"object", "chat.completion"}, {"created", (long long)std::time(nullptr)}, {"model", *modelName},
-                                     {"choices", json::array({json({{"index", 0}, {"message", msg}, {"finish_reason", "stop"}})})}};
+                                     {"choices", json::array({json({{"index", 0}, {"message", msg}, {"finish_reason", finish}})})}};
                         if (up.contains("usage")) resp["usage"] = up["usage"];
                         send(sock, 200, "OK", "application/json", resp.dump());
                     } else if (state == "error" || state == "cancelled") {
@@ -210,7 +245,11 @@ void LocalServer::accept() {
                     }
                 };
                 const json r = m_core->startChat("local endpoint", req, sink);
-                if (!r.value("ok", false)) { sendError(s, 400, "Bad Request", r.value("error", "refused"), "invalid_request_error"); return; }
+                if (!r.value("ok", false)) {
+                    if (r.value("code", "") == "busy") sendError(s, 429, "Too Many Requests", r.value("error", "busy"), "rate_limit_error");
+                    else sendError(s, 400, "Bad Request", r.value("error", "refused"), "invalid_request_error");
+                    return;
+                }
                 *jid = r.value("jobId", ""); *modelName = r.value("model", "");
                 // the client went away: stop paying for an answer nobody reads
                 QObject::connect(s, &QTcpSocket::disconnected, m_srv, [this, jid] { m_core->cancelJob(*jid); });

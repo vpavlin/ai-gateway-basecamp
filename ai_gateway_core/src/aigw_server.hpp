@@ -26,6 +26,7 @@ private:
     QTcpServer* m_srv;
     int m_port = 0;
     int m_open = 0;   // open connections (capped)
-    std::deque<QPointer<QTcpSocket>> m_waiting;   // connections whose headers haven't passed the checks yet, oldest first
+    struct Waiting { QPointer<QTcpSocket> sock; qint64 since = 0; };
+    std::deque<Waiting> m_waiting;   // connections whose headers haven't passed the checks yet, oldest first (and when they came)
 };
 }  // namespace aigw
