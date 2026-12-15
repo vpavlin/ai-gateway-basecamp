@@ -6,12 +6,7 @@
     # connector modules, optional dependencies: Basecamp starts them with the gateway when they are installed.
     # The gateway calls them by name; the builder still needs each one's contract.
     routstr_core = {
-      url = "github:vpavlin/routstr-basecamp/7785552f7ac30b87a8332530ddcbe5ecb14405fa?dir=routstr_core";
-      inputs.logos-module-builder.follows = "logos-module-builder";
-    };
-    # LAN builds only (the Private AI prototype isn't published): drop for a public release
-    private_ai_core = {
-      url = "path:/home/vpavlin/private-ai-proto/basecamp/private_ai_core";
+      url = "github:vpavlin/routstr-basecamp/97b469136775e18ff0afc5e983a95323907931d6?dir=routstr_core";
       inputs.logos-module-builder.follows = "logos-module-builder";
     };
   };

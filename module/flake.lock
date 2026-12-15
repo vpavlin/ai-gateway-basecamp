@@ -3,7 +3,7 @@
     "ai_gateway_core": {
       "inputs": {
         "logos-module-builder": "logos-module-builder",
-        "private_ai_core": "private_ai_core"
+        "routstr_core": "routstr_core"
       },
       "locked": {
         "path": "../ai_gateway_core",
@@ -15,50 +15,34 @@
       },
       "parent": []
     },
-    "attested_inference_module": {
-      "inputs": {
-        "logos-module-builder": [
-          "ai_gateway_core",
-          "private_ai_core",
-          "logos-module-builder"
-        ],
-        "tor_module": [
-          "ai_gateway_core",
-          "private_ai_core",
-          "tor_module"
-        ]
-      },
-      "locked": {
-        "narHash": "sha256-aV2PPu7JvydH3YwE7g3QGovPPOaCt9sSszj/nWh02Jk=",
-        "path": "/home/vpavlin/private-ai-proto/basecamp/attested_inference_module",
-        "type": "path"
-      },
-      "original": {
-        "path": "/home/vpavlin/private-ai-proto/basecamp/attested_inference_module",
-        "type": "path"
-      }
-    },
     "cashu_wallet_module": {
       "inputs": {
         "logos-module-builder": [
           "ai_gateway_core",
-          "private_ai_core",
+          "routstr_core",
           "logos-module-builder"
         ],
         "tor_module": [
           "ai_gateway_core",
-          "private_ai_core",
+          "routstr_core",
           "tor_module"
         ]
       },
       "locked": {
-        "narHash": "sha256-dDoOQ7w6PdMApzV/sQQN17wLOaS5yYJ6lTMFiK52HEU=",
-        "path": "/home/vpavlin/logos-cashu-wallet/cashu_wallet_module",
-        "type": "path"
+        "dir": "cashu_wallet_module",
+        "lastModified": 1797328022,
+        "narHash": "sha256-KZB/2CpdiHnKtdWb+OSF8cyy9l7sA/ZfGd/H4LXSjJ0=",
+        "owner": "vpavlin",
+        "repo": "cashu-wallet-basecamp",
+        "rev": "bf2f0b0f51baae99e5ab89ab62e5150ab8310619",
+        "type": "github"
       },
       "original": {
-        "path": "/home/vpavlin/logos-cashu-wallet/cashu_wallet_module",
-        "type": "path"
+        "dir": "cashu_wallet_module",
+        "owner": "vpavlin",
+        "repo": "cashu-wallet-basecamp",
+        "rev": "bf2f0b0f51baae99e5ab89ab62e5150ab8310619",
+        "type": "github"
       }
     },
     "logos-cpp-sdk": {
@@ -4366,9 +4350,14 @@
         "type": "github"
       }
     },
-    "private_ai_core": {
+    "root": {
       "inputs": {
-        "attested_inference_module": "attested_inference_module",
+        "ai_gateway_core": "ai_gateway_core",
+        "logos-module-builder": "logos-module-builder_2"
+      }
+    },
+    "routstr_core": {
+      "inputs": {
         "cashu_wallet_module": "cashu_wallet_module",
         "logos-module-builder": [
           "ai_gateway_core",
@@ -4377,19 +4366,20 @@
         "tor_module": "tor_module"
       },
       "locked": {
-        "narHash": "sha256-ubXjGwMDgf3ZHlGvE6nnz9gu91VEhD+9XA2xw60tpNc=",
-        "path": "/home/vpavlin/private-ai-proto/basecamp/private_ai_core",
-        "type": "path"
+        "dir": "routstr_core",
+        "lastModified": 1797341850,
+        "narHash": "sha256-mgcTwLCtTLCxwlD5QOaby6/uSTRTrzb2Hnvs8gjvO+M=",
+        "owner": "vpavlin",
+        "repo": "routstr-basecamp",
+        "rev": "97b469136775e18ff0afc5e983a95323907931d6",
+        "type": "github"
       },
       "original": {
-        "path": "/home/vpavlin/private-ai-proto/basecamp/private_ai_core",
-        "type": "path"
-      }
-    },
-    "root": {
-      "inputs": {
-        "ai_gateway_core": "ai_gateway_core",
-        "logos-module-builder": "logos-module-builder_2"
+        "dir": "routstr_core",
+        "owner": "vpavlin",
+        "repo": "routstr-basecamp",
+        "rev": "97b469136775e18ff0afc5e983a95323907931d6",
+        "type": "github"
       }
     },
     "rust-overlay": {
@@ -4439,7 +4429,7 @@
       "inputs": {
         "logos-module-builder": [
           "ai_gateway_core",
-          "private_ai_core",
+          "routstr_core",
           "logos-module-builder"
         ]
       },
