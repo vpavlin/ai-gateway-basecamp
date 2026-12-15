@@ -44,7 +44,7 @@
 using json = nlohmann::json;
 
 namespace {
-const char* kVersion = "0.2.10";
+const char* kVersion = "0.2.11";
 
 long long nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -235,15 +235,16 @@ bool anonymousName(const std::string& n) { return n == "<host>" || n == "<unknow
 // keeps the results that follow it; and the newest exchange (from the last such message on) always stays:
 // an agent loop (one user turn, then rounds of tool calls) keeps its latest call for the results the app
 // sends next. Used both for what is kept and for what is sent (0.2.8 diff review).
-size_t historyStart(const nlohmann::json& h, size_t budget, size_t maxMsgs) {
+size_t historyStart(const nlohmann::json& h, size_t budget, size_t maxMsgs, bool preferUser) {
     if (h.empty()) return 0;
     size_t last = h.size();
     for (size_t i = h.size(); i-- > 0;) if (jstr(h[i], "role") != "tool") { last = i; break; }
     if (last == h.size()) return h.size();   // nothing but tool results: none can be sent on their own
     size_t total = 0;
     for (size_t i = last; i < h.size(); i++) total += h[i].dump().size();
-    // the oldest cut that fits; a user turn is preferred (strict chat templates want user first), an
-    // answer only when no user turn fits (an agent loop's single user turn is long gone) (0.2.9 review #4)
+    // `best`: the oldest cut that fits (the minimal cut: 0 when everything fits, unless the history starts
+    // with orphaned tool results). What is KEPT always uses it, so nothing is dropped that still fits
+    // (0.2.10 review #1).
     size_t best = last;
     size_t bestUser = jstr(h[last], "role") == "user" ? last : h.size();
     for (size_t i = last; i-- > 0;) {
@@ -253,7 +254,11 @@ size_t historyStart(const nlohmann::json& h, size_t budget, size_t maxMsgs) {
         if (r != "tool") best = i;
         if (r == "user") bestUser = i;
     }
-    return bestUser < h.size() ? bestUser : best;
+    if (!preferUser || bestUser >= h.size() || bestUser == best) return best;
+    // What is SENT starts at a user turn when one fits (strict chat templates want user first), but only
+    // when that drops no tool exchange: an agent loop keeps its tool context (0.2.9 review #4, 0.2.10 #1).
+    for (size_t i = best; i < bestUser; i++) if (jstr(h[i], "role") == "tool") return best;
+    return bestUser;
 }
 // a model's price from a connector module: a number, a short string, or a small object of numbers under
 // known keys (routstr_core sends {in,out,per,request}; private_ai_core passes the node's {in,out}) (0.2.9 review #2)
@@ -1200,8 +1205,16 @@ void AiGatewayCoreImpl::trimJobs() {
         auto& j = it->second;
         if (j->state == "running") { ++it; continue; }
         if (now - j->finishedMs > kFinishedKeepMs) { it = m_jobs.erase(it); continue; }
-        if (!j->keptBytes) j->keptBytes = 256 + j->text.size() + j->error.size() + (j->message.is_null() ? 0 : j->message.dump().size())
-                                          + (j->result.is_null() ? 0 : j->result.dump().size()) + (j->turn.is_null() ? 0 : j->turn.dump().size());
+        if (!j->keptBytes) {
+            // the answer's message usually repeats its text (non-streamed answers, connector modules): its
+            // content is counted once (0.2.10 review #2)
+            size_t msg = j->message.is_null() ? 0 : j->message.dump().size();
+            if (msg && j->message.is_object() && j->message.contains("content") && j->message["content"].is_string()
+                && j->message["content"].get_ref<const std::string&>() == j->text)
+                msg = msg > j->text.size() ? msg - j->text.size() : 0;
+            j->keptBytes = 256 + j->text.size() + j->error.size() + msg
+                           + (j->result.is_null() ? 0 : j->result.dump().size()) + (j->turn.is_null() ? 0 : j->turn.dump().size());
+        }
         done.push_back(j);
         ++it;
     }
@@ -1216,7 +1229,10 @@ void AiGatewayCoreImpl::trimJobs() {
         auto& v = kv.second;
         Use u; for (const auto& j : v) { u.n++; u.bytes += j->keptBytes; }
         size_t at = 0;
-        while (at < v.size() && (u.n > kMaxFinishedPerApp || u.bytes > kMaxFinishedBytesPerApp)) {
+        // an app's newest answer, under a minute old, is never taken here: it has to be readable right after
+        // it finishes (the global limits below still bound memory) (0.2.10 review #2)
+        const size_t keepNewest = (!v.empty() && now - v.back()->finishedMs < kFinishedMinKeepMs) ? 1 : 0;
+        while (at + keepNewest < v.size() && (u.n > kMaxFinishedPerApp || u.bytes > kMaxFinishedBytesPerApp)) {
             m_jobs.erase(v[at]->id); u.n--; u.bytes -= v[at]->keptBytes; at++;
         }
         v.erase(v.begin(), v.begin() + at);
@@ -1292,7 +1308,7 @@ void AiGatewayCoreImpl::finishJob(std::shared_ptr<Job> j, const std::string& sta
                 json ans = j->message.is_object() ? j->message : json({{"role", "assistant"}, {"content", j->text}});
                 se.history.push_back(ans);
                 // the oldest go, never a tool result apart from its call, never the newest exchange (AG-R4-L3)
-                const size_t start = historyStart(se.history, std::min(kSessionMaxChars, se.maxHistoryChars), kSessionMaxMessages);
+                const size_t start = historyStart(se.history, std::min(kSessionMaxChars, se.maxHistoryChars), kSessionMaxMessages, false);
                 if (start > 0) se.history.erase(se.history.begin(), se.history.begin() + (std::ptrdiff_t)start);
             }
         }
@@ -1422,7 +1438,7 @@ std::string AiGatewayCoreImpl::sessionChat(std::string sessionId, std::string tu
         budget = std::min<size_t>(budget, win > used ? (size_t)((win - used) * 0.9) : 0);
     }
     // the same rule as what is kept: a tool result is never sent apart from its call (AG-R4-L3)
-    const size_t first = historyStart(se->history, budget, (size_t)-1);
+    const size_t first = historyStart(se->history, budget, (size_t)-1, true);
     for (size_t i = first; i < se->history.size(); i++) msgs.push_back(se->history[i]);
     if (!context.empty()) msgs.push_back({{"role", "system"}, {"content", "Current state (for this request only):\n" + context}});
     for (const auto& m : turn) msgs.push_back(m);
@@ -2001,9 +2017,10 @@ struct AigwTest {
     static size_t finished(AiGatewayCoreImpl& c, const std::string& app = "");
     static size_t finishedBytes(AiGatewayCoreImpl& c);
     static bool has(AiGatewayCoreImpl& c, const std::string& id);
-    static std::string addFinished(AiGatewayCoreImpl& c, const std::string& app, size_t bytes, long long agoMs);
+    static std::string addFinished(AiGatewayCoreImpl& c, const std::string& app, size_t bytes, long long agoMs, bool withMessage = false);
     static bool serverRunning(AiGatewayCoreImpl& c);
     static size_t historyStart(const nlohmann::json& h, size_t budget, size_t maxMsgs);
+    static size_t historyKeep(const nlohmann::json& h, size_t budget, size_t maxMsgs);
 };
 size_t AigwTest::finished(AiGatewayCoreImpl& c, const std::string& app) {
     std::lock_guard<std::recursive_mutex> lk(c.m_mtx);
@@ -2019,15 +2036,17 @@ size_t AigwTest::finishedBytes(AiGatewayCoreImpl& c) {
 }
 bool AigwTest::has(AiGatewayCoreImpl& c, const std::string& id) { std::lock_guard<std::recursive_mutex> lk(c.m_mtx); return c.m_jobs.count(id) > 0; }
 // a finished job of `app` holding `bytes` of answer, finished `agoMs` ago; trims as a real finish does
-std::string AigwTest::addFinished(AiGatewayCoreImpl& c, const std::string& app, size_t bytes, long long agoMs) {
+std::string AigwTest::addFinished(AiGatewayCoreImpl& c, const std::string& app, size_t bytes, long long agoMs, bool withMessage) {
     std::lock_guard<std::recursive_mutex> lk(c.m_mtx);
     auto j = std::make_shared<AiGatewayCoreImpl::Job>();
     j->id = c.newId("job-"); j->caller = app; j->kind = "chat"; j->state = "done";
     j->text.assign(bytes, 'x'); j->startedMs = nowMs() - agoMs - 1; j->finishedMs = nowMs() - agoMs;
+    if (withMessage) j->message = {{"role", "assistant"}, {"content", j->text}};
     c.m_jobs[j->id] = j;
     c.trimJobs();
     return j->id;
 }
 bool AigwTest::serverRunning(AiGatewayCoreImpl& c) { std::lock_guard<std::recursive_mutex> lk(c.m_mtx); return c.m_server != nullptr; }
-size_t AigwTest::historyStart(const nlohmann::json& h, size_t budget, size_t maxMsgs) { return ::historyStart(h, budget, maxMsgs); }
+size_t AigwTest::historyStart(const nlohmann::json& h, size_t budget, size_t maxMsgs) { return ::historyStart(h, budget, maxMsgs, true); }
+size_t AigwTest::historyKeep(const nlohmann::json& h, size_t budget, size_t maxMsgs) { return ::historyStart(h, budget, maxMsgs, false); }
 #endif

@@ -81,15 +81,20 @@ void LocalServer::accept() {
             // read what the waiting connections have sent: the ones that pass the checks stop waiting
             const auto waiting = m_waiting;
             for (const auto& w : waiting) if (w.sock && (w.sock->bytesAvailable() > 0 || w.sock->waitForReadyRead(0))) emit w.sock->readyRead();
+            // the ones just answered (401, 403, …) gave their slot back: push someone out only if still full
+            // (0.2.10 review #3)
             QTcpSocket* oldest = nullptr;
-            while (!m_waiting.empty() && !oldest) {
+            while (m_open >= kMaxConnections && !m_waiting.empty() && !oldest) {
                 if (m_waiting.front().sock) oldest = m_waiting.front().sock;
                 m_waiting.erase(m_waiting.begin());
             }
             if (oldest) { oldest->abort(); oldest->deleteLater(); }
         }
         m_open++;
-        QObject::connect(s, &QObject::destroyed, m_srv, [this] { m_open--; });
+        // a slot is given back when the socket goes, or as soon as it is answered without passing the checks
+        // (it is only closing then; Qt deletes it later, after this burst of accepts) (0.2.10 review #3)
+        auto counted = std::make_shared<bool>(true);
+        QObject::connect(s, &QObject::destroyed, m_srv, [this, counted] { if (*counted) { *counted = false; m_open--; } });
         m_waiting.push_back(Waiting{QPointer<QTcpSocket>(s), QDateTime::currentMSecsSinceEpoch()});
         auto buf = std::make_shared<std::string>();
         auto handled = std::make_shared<bool>(false);
@@ -102,13 +107,17 @@ void LocalServer::accept() {
         QObject::connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
         QTimer::singleShot(kHeaderTimeoutMs, s, [s, handled, admitted] { if (!*handled && !*admitted) { *handled = true; s->abort(); s->deleteLater(); } });
         QTimer::singleShot(kReadTimeoutMs, s, [s, handled] { if (!*handled) { *handled = true; s->abort(); s->deleteLater(); } });
-        auto onRead = [this, s, buf, handled, admitted, scanned, hdrEndAt, contentLength, method, path, chunked] {
+        auto onRead = [this, s, buf, handled, admitted, scanned, hdrEndAt, contentLength, method, path, chunked, counted] {
             if (*handled) { s->readAll(); return; }
             // answered before it passed the checks (401, 403, /health, …): it waits no more, so it is
             // never what makes room for a newcomer (0.2.9 review #5)
-            struct Unwait { LocalServer* srv; QTcpSocket* s; const bool& handled; const bool& admitted;
-                ~Unwait() { if (handled && !admitted) for (auto it = srv->m_waiting.begin(); it != srv->m_waiting.end(); ++it) if (it->sock == s) { srv->m_waiting.erase(it); break; } } }
-                unwait{this, s, *handled, *admitted};
+            struct Unwait { LocalServer* srv; QTcpSocket* s; const bool& handled; const bool& admitted; bool& counted;
+                ~Unwait() {
+                    if (!handled || admitted) return;
+                    for (auto it = srv->m_waiting.begin(); it != srv->m_waiting.end(); ++it) if (it->sock == s) { srv->m_waiting.erase(it); break; }
+                    if (counted) { counted = false; srv->m_open--; }
+                } }
+                unwait{this, s, *handled, *admitted, *counted};
             const QByteArray in = s->readAll();
             buf->append(in.constData(), (size_t)in.size());
             if (*hdrEndAt == std::string::npos) {

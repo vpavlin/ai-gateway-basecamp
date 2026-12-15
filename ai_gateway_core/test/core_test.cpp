@@ -9,9 +9,10 @@ struct AigwTest {
     static size_t finished(AiGatewayCoreImpl& c, const std::string& app = "");
     static size_t finishedBytes(AiGatewayCoreImpl& c);
     static bool has(AiGatewayCoreImpl& c, const std::string& id);
-    static std::string addFinished(AiGatewayCoreImpl& c, const std::string& app, size_t bytes, long long agoMs);
+    static std::string addFinished(AiGatewayCoreImpl& c, const std::string& app, size_t bytes, long long agoMs, bool withMessage = false);
     static bool serverRunning(AiGatewayCoreImpl& c);
     static size_t historyStart(const nlohmann::json& h, size_t budget, size_t maxMsgs);
+    static size_t historyKeep(const nlohmann::json& h, size_t budget, size_t maxMsgs);
 };
 
 #include <QCoreApplication>
@@ -558,7 +559,7 @@ int main(int argc, char** argv) {
         pump(300);
         // AG-R2-8: an app doesn't learn where the keys are
         as(logos::CallerKind::Module, "some_app");
-        CHECK(!J(core.about()).contains("dataDir") && J(core.about()).value("version", "") == "0.2.10", "AG-R2-8: about() gives an app the version, not the data directory");
+        CHECK(!J(core.about()).contains("dataDir") && J(core.about()).value("version", "") == "0.2.11", "AG-R2-8: about() gives an app the version, not the data directory");
         view();
         CHECK(J(core.about()).contains("dataDir"), "the view still sees it");
     }
@@ -944,6 +945,30 @@ int main(int argc, char** argv) {
             json loop = json::array({M("user", "do it"), M("assistant", "c1"), M("tool", "r1"), M("assistant", "c2"), M("tool", "r2"), M("assistant", "c3"), M("tool", "r3")});
             const size_t sl = AigwTest::historyStart(loop, 1u << 20, 4);
             CHECK(sl < loop.size() && loop[sl]["role"] == "assistant", "0.2.9 review #4: an agent loop with no user turn in reach starts at an answer, never at a tool result (index " + std::to_string(sl) + ")");
+        }
+        // 0.2.10 review #1: what is KEPT is cut minimally: a history that fits is kept whole, whatever it
+        // starts with; only what is SENT prefers a user turn, and never at the cost of tool context
+        {
+            auto M = [](const char* r, const std::string& c) { return json({{"role", r}, {"content", c}}); };
+            json agent = json::array({M("assistant", "c1"), M("tool", "r1"), M("assistant", "c2"), M("tool", "r2"), M("assistant", "c3"), M("user", "next"), M("assistant", "a")});
+            CHECK(AigwTest::historyKeep(agent, 1u << 20, 1000) == 0, "0.2.10 review #1: [A,T,A,T,A,U,A] that fits is kept whole (index " + std::to_string(AigwTest::historyKeep(agent, 1u << 20, 1000)) + ")");
+            CHECK(AigwTest::historyStart(agent, 1u << 20, 1000) == 0, "0.2.10 review #1: [A,T,A,T,A,U,A] is sent with its tool context (index " + std::to_string(AigwTest::historyStart(agent, 1u << 20, 1000)) + ")");
+            json greet = json::array({M("assistant", "hello"), M("user", "u"), M("assistant", "a")});
+            CHECK(AigwTest::historyKeep(greet, 1u << 20, 1000) == 0, "0.2.10 review #1: [A,U,A] is kept whole");
+            CHECK(AigwTest::historyStart(greet, 1u << 20, 1000) == 1, "0.2.10 review #1: [A,U,A] is sent from the user turn");
+            json uaua = json::array({M("user", "u1"), M("assistant", "a1"), M("user", "u2"), M("assistant", "a2")});
+            CHECK(AigwTest::historyKeep(uaua, 1u << 20, 3) == 1, "0.2.10 review #1: U A U A with room for 3 keeps the 3 newest");
+        }
+        // 0.2.10 review #2: an 8 MiB answer whose message repeats its text is counted once and stays readable;
+        // an app's newest answer isn't taken by its own per-app cap right after it finishes
+        {
+            const std::string big = AigwTest::addFinished(core, "bigmsg", 8u << 20, 0, true);
+            CHECK(AigwTest::has(core, big), "0.2.10 review #2: an 8 MiB answer with a repeating message is still there right after it finishes");
+            const std::string huge = AigwTest::addFinished(core, "hugeapp", 17u << 20, 0);
+            CHECK(AigwTest::has(core, huge), "0.2.10 review #2: an app's newest answer stays readable even over its per-app cap");
+            pump(5);   // finished a little later, so it is the newer one
+            const std::string next = AigwTest::addFinished(core, "hugeapp", 100, 0);
+            CHECK(!AigwTest::has(core, huge) && AigwTest::has(core, next), "0.2.10 review #2: the older over-cap answer goes once a newer one exists");
         }
         // 0.2.9 review #3: one app's flood can't push out another app's answer that was just finished
         {

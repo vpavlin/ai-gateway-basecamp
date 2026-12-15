@@ -112,3 +112,11 @@ Auditor's round-3 report (`audit-f05ec32`) was written against 0.2.6; S1 (sessio
 Accepted limit (S8): an intent's `requesterName` is what the requesting app declares. Another app can make
 its intents show under that name in Apps & usage (attribution only): it gets no other app's session id,
 and direct calls are counted under the module name the runtime reports.
+
+### 0.2.10 diff review (core 0.2.11)
+
+| Finding | Decision |
+|---|---|
+| #1 | History: what is **kept** is cut minimally (a history that fits is kept whole, whatever it starts with); what is **sent** prefers to start at a user turn, but only when that drops no tool exchange, so an agent loop keeps its tool context. |
+| #2 | Finished answers: an answer's message that repeats its text is counted once; an app's newest answer, under a minute old, is never taken by the per-app cap (the global limits still bound memory). |
+| #3 | Flood test now holds 300 connections (more than the 256 slots) before the client asks. It exposed that a socket answered before passing the checks (401, 403) still held its slot until Qt deleted it, after the burst of accepts, so the waiting client could be pushed out: such a socket now gives its slot back at once, and a connection is pushed out only if the slots are still full after the waiting ones were read. 30/30 under every flood shape, also under ASan + UBSan. |
