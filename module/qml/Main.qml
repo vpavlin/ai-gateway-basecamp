@@ -739,7 +739,9 @@ Item {
                         title: "Experimental: report issues!"
                         message: "This connector follows the provider's documentation but hasn't been tried with a real key yet. If something doesn't work, please open an issue: " + root.issuesUrl
                     }
-                    Text { textFormat: Text.PlainText; color: root.tierColor(edCol.p.privacy); text: "Privacy: " + (edCol.p.privacyNote || ((root.tierNames[edCol.p.privacy] || "") + " — " + (root.tierHelp[edCol.p.privacy] || ""))); wrapMode: Text.Wrap; Layout.fillWidth: true }
+                    // custom: the tier chosen below (the saved one when editing), not the preset's default
+                    Text { readonly property string tier: edCol.p.id === "custom" ? edTier.value : edCol.p.privacy
+                        textFormat: Text.PlainText; color: root.tierColor(tier); text: "Privacy: " + ((edCol.p.id !== "custom" && edCol.p.privacyNote) || ((root.tierNames[tier] || "") + " — " + (root.tierHelp[tier] || ""))); wrapMode: Text.Wrap; Layout.fillWidth: true }
                     Text { textFormat: Text.PlainText; visible: (edCol.p.steps || []).length > 0; text: "How to set it up"; color: root.cText; font.bold: true; Layout.topMargin: 6 }
                     Repeater { model: edCol.p.steps || []
                                delegate: Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cText; text: (index + 1) + ". " + modelData } }

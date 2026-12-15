@@ -11,6 +11,7 @@ struct AigwTest {
     static bool has(AiGatewayCoreImpl& c, const std::string& id);
     static std::string addFinished(AiGatewayCoreImpl& c, const std::string& app, size_t bytes, long long agoMs);
     static bool serverRunning(AiGatewayCoreImpl& c);
+    static size_t historyStart(const nlohmann::json& h, size_t budget, size_t maxMsgs);
 };
 
 #include <QCoreApplication>
@@ -557,7 +558,7 @@ int main(int argc, char** argv) {
         pump(300);
         // AG-R2-8: an app doesn't learn where the keys are
         as(logos::CallerKind::Module, "some_app");
-        CHECK(!J(core.about()).contains("dataDir") && J(core.about()).value("version", "") == "0.2.9", "AG-R2-8: about() gives an app the version, not the data directory");
+        CHECK(!J(core.about()).contains("dataDir") && J(core.about()).value("version", "") == "0.2.10", "AG-R2-8: about() gives an app the version, not the data directory");
         view();
         CHECK(J(core.about()).contains("dataDir"), "the view still sees it");
     }
@@ -711,6 +712,23 @@ int main(int argc, char** argv) {
             CHECK(J(core.about()).value("name", "") == "ai_gateway_core", "AG-R3-8: a core deleted with a module call on its way is not called back (no crash)");
             setenv("AIGW_CORE_DATA", data.c_str(), 1);
         }
+        // 0.2.9 review S8 nit: a key in connectors.json with spaces/newline around it (hand-edited, or saved
+        // by an older build) is trimmed on load, not blanked
+        {
+            const std::string base = std::string(tmp ? tmp : "/tmp") + "/aigw-keytrim";
+            std::system(("rm -rf '" + base + "' && mkdir -m 700 '" + base + "'").c_str());
+            std::system(("printf '[{\"id\":\"hand\",\"preset\":\"custom\",\"enabled\":true,\"baseUrl\":\"http://127.0.0.1:18765/v1\",\"apiKey\":\"  sekret \\\\n\"}]' > '" + base + "/connectors.json' && chmod 600 '" + base + "/connectors.json'").c_str());
+            setenv("AIGW_CORE_DATA", base.c_str(), 1);
+            auto* b = new AiGatewayCoreImpl();
+            b->fakeStart();
+            view();
+            b->refreshModels();
+            CHECK(waitUntil([&] { for (auto& m : J(b->models())) if (m.value("connector", "") == "hand") return true; return false; }, 5000),
+                  "0.2.9 review: a stored key with whitespace around it is trimmed on load and works " + sh("cat '" + base + "/connectors.json'"));
+            delete b;
+            pump(100);
+            setenv("AIGW_CORE_DATA", data.c_str(), 1);
+        }
     }
 
     std::printf("round 4 (audit AG-R4):\n");
@@ -793,6 +811,11 @@ int main(int argc, char** argv) {
         // a flood that sends one byte per connection ("started sending") must not lock the token holder out
         const std::string fb = offThread("python3 " + dir + "/flood_byte.py 18822 " + tok + " 30");
         CHECK(fb.find("ok=30 fail=0") != std::string::npos, "0.2.8 diff review: under a one-byte-per-connection flood every request of the token holder is answered: " + fb);
+        // 0.2.9 review #5: every flood shape, also with the client sending a little after it connects
+        for (const char* shape : {"silent 8 0", "byte 16 20", "slowhdr 16 20", "badtok 8 0", "badtok 16 20"}) {
+            const std::string fx = offThread("python3 " + dir + "/flood_x.py 18822 " + tok + " 30 " + shape);
+            CHECK(fx.find("ok=30 fail=0") != std::string::npos, std::string("0.2.9 review #5: the token holder is answered under a '") + shape + "' flood: " + fx);
+        }
         core.setSettings(R"({"server":{"enabled":false}})");
         pump(300);
 
@@ -911,6 +934,26 @@ int main(int argc, char** argv) {
               "S8: a pasted key with spaces/newline around it is trimmed and works");
         core.removeConnector(ksid);
 
+        // 0.2.9 review #4: history is cut before a user turn when one fits (strict chat templates want user
+        // first); an answer only when no user turn fits (an agent loop)
+        {
+            auto M = [](const char* r, const std::string& c) { return json({{"role", r}, {"content", c}}); };
+            json uaua = json::array({M("user", "u1"), M("assistant", "a1"), M("user", "u2"), M("assistant", "a2")});
+            const size_t st = AigwTest::historyStart(uaua, 1u << 20, 3);
+            CHECK(st < uaua.size() && uaua[st]["role"] == "user", "0.2.9 review #4: U A U A with room for 3 starts at a user turn (index " + std::to_string(st) + ")");
+            json loop = json::array({M("user", "do it"), M("assistant", "c1"), M("tool", "r1"), M("assistant", "c2"), M("tool", "r2"), M("assistant", "c3"), M("tool", "r3")});
+            const size_t sl = AigwTest::historyStart(loop, 1u << 20, 4);
+            CHECK(sl < loop.size() && loop[sl]["role"] == "assistant", "0.2.9 review #4: an agent loop with no user turn in reach starts at an answer, never at a tool result (index " + std::to_string(sl) + ")");
+        }
+        // 0.2.9 review #3: one app's flood can't push out another app's answer that was just finished
+        {
+            const std::string victim = AigwTest::addFinished(core, "victim", 100, 0);
+            for (int k = 0; k < 40; k++) AigwTest::addFinished(core, "attacker", 4u << 20, 0);
+            CHECK(AigwTest::has(core, victim), "0.2.9 review #3: an app's fresh answer survives another app finishing 40 x 4 MB");
+            CHECK(AigwTest::finishedBytes(core) <= (64u << 20), "0.2.9 review #3: the 64 MB limit still holds");
+            size_t att = 0; for (int k = 0; k < 1; k++) att = AigwTest::finished(core, "attacker");
+            CHECK(att * (4u << 20) <= (16u << 20) + (4u << 20), "0.2.9 review #3: one app keeps at most ~16 MB of finished answers (" + std::to_string(att) + " x 4 MB)");
+        }
         // S4: finished jobs are bounded per app, in total, in memory, and by age
         for (int i = 0; i < 60; i++) AigwTest::addFinished(core, "hog", 10, 0);
         CHECK(AigwTest::finished(core, "hog") == 50, "S4: one app keeps at most 50 finished answers (" + std::to_string(AigwTest::finished(core, "hog")) + ")");
@@ -955,6 +998,31 @@ int main(int argc, char** argv) {
         waitUntil([&] { for (auto& m : J(core.models())) if (m.value("id", "") == "private_ai_core/big") { bm = m; return true; } return false; }, 3000);
         CHECK(!bm.is_null() && bm.value("name", "").size() == 200 && !bm.contains("price") && bm.value("unit", "").size() == 32 && bm["tools"].is_null() && !bm.contains("extra"),
               "S7: a model's name/unit are bounded, a non-number/long price and unknown fields are dropped, tools must be a boolean " + bm.dump().substr(0, 200));
+        // 0.2.9 review #2: routstr_core's real price object (and private_ai_core's {in,out}) is kept; an object
+        // with unknown keys or non-number values is dropped
+        pa.describeRaw.clear();
+        pa.modelsRaw = json({{"ok", true}, {"models", {
+            {{"id", "rs"}, {"name", "rs"}, {"privacy", "standard"}, {"tools", false}, {"jsonSchema", false}, {"price", {{"in", 0.15}, {"out", 0.6}, {"per", 1000000}, {"request", 0}}}, {"unit", "sat"}, {"via", {"Node A"}}},
+            {{"id", "pa"}, {"name", "pa"}, {"privacy", "tee-e2ee"}, {"tools", false}, {"price", {{"in", 6}, {"out", 36}}}},
+            {{"id", "odd"}, {"name", "odd"}, {"price", {{"in", 1}, {"evil", std::string(5000, 'e')}}}},
+            {{"id", "odd2"}, {"name", "odd2"}, {"price", {{"in", "lots"}}}}}}}).dump();
+        pump(500);
+        core.refreshModels();
+        auto modelBy = [&](const std::string& id) { for (auto& m : J(core.models())) if (m.value("id", "") == id) return m; return json(); };
+        waitUntil([&] { return !modelBy("private_ai_core/odd2").is_null(); }, 3000);
+        CHECK(modelBy("private_ai_core/rs").contains("price") && modelBy("private_ai_core/rs")["price"].value("per", 0) == 1000000, "0.2.9 review #2: routstr_core's price object {in,out,per,request} is kept " + modelBy("private_ai_core/rs").dump().substr(0, 200));
+        CHECK(modelBy("private_ai_core/pa").contains("price"), "0.2.9 review #2: a {in,out} price is kept");
+        CHECK(!modelBy("private_ai_core/odd").contains("price") && !modelBy("private_ai_core/odd2").contains("price"), "0.2.9 review #2: a price object with unknown keys or non-number values is dropped");
+        // 0.2.9 review #1: a module that is merely named ai_gateway (not the view) gets the per-app session cap
+        {
+            as(logos::CallerKind::Module, "ai_gateway");
+            int opened = 0; std::vector<std::string> ids;
+            for (int k = 0; k < 8; k++) { json so = J(core.openSession("", R"({"title":"t","model":"private_ai_core/rs"})")); if (so.value("ok", false)) { opened++; ids.push_back(so.value("sessionId", "")); } }
+            CHECK(opened == 5, "0.2.9 review #1: a module named ai_gateway opens at most 5 sessions (" + std::to_string(opened) + ")");
+            for (auto& id : ids) core.closeSession(id);
+            as(logos::CallerKind::Module, "ai_gateway_backend");
+            for (auto& id : ids) core.closeSession(id);
+        }
         pa.describeRaw = "{\"ok\":true,\"name\":\"" + std::string(300 * 1024, 'x') + "\"}";
         pump(500);   // the last probe's model call has answered: a new probe isn't skipped as "one at a time"
         core.refreshModels();

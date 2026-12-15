@@ -44,7 +44,7 @@
 using json = nlohmann::json;
 
 namespace {
-const char* kVersion = "0.2.9";
+const char* kVersion = "0.2.10";
 
 long long nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -242,15 +242,41 @@ size_t historyStart(const nlohmann::json& h, size_t budget, size_t maxMsgs) {
     if (last == h.size()) return h.size();   // nothing but tool results: none can be sent on their own
     size_t total = 0;
     for (size_t i = last; i < h.size(); i++) total += h[i].dump().size();
+    // the oldest cut that fits; a user turn is preferred (strict chat templates want user first), an
+    // answer only when no user turn fits (an agent loop's single user turn is long gone) (0.2.9 review #4)
     size_t best = last;
+    size_t bestUser = jstr(h[last], "role") == "user" ? last : h.size();
     for (size_t i = last; i-- > 0;) {
         total += h[i].dump().size();
         if (total > budget || h.size() - i > maxMsgs) break;
-        if (jstr(h[i], "role") != "tool") best = i;
+        const std::string r = jstr(h[i], "role");
+        if (r != "tool") best = i;
+        if (r == "user") bestUser = i;
     }
-    return best;
+    return bestUser < h.size() ? bestUser : best;
+}
+// a model's price from a connector module: a number, a short string, or a small object of numbers under
+// known keys (routstr_core sends {in,out,per,request}; private_ai_core passes the node's {in,out}) (0.2.9 review #2)
+bool priceOk(const nlohmann::json& p) {
+    if (p.is_number()) return true;
+    if (p.is_string()) return p.get<std::string>().size() <= 32;
+    if (!p.is_object() || p.empty() || p.size() > 8) return false;
+    static const char* known[] = {"in", "out", "per", "request", "input", "output", "prompt", "completion"};
+    for (auto it = p.begin(); it != p.end(); ++it) {
+        bool ok = false;
+        for (const char* k : known) if (it.key() == k) ok = true;
+        if (!ok || !(it.value().is_number() || it.value().is_null())) return false;
+    }
+    return true;
 }
 // an API key may go into a header: no control characters (CR/LF would add headers) (S8)
+// spaces, tabs and line breaks around a pasted or hand-edited key are dropped
+std::string trimKey(std::string k) {
+    auto ws = [](char ch) { return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'; };
+    while (!k.empty() && ws(k.back())) k.pop_back();
+    size_t b = 0; while (b < k.size() && ws(k[b])) b++;
+    return k.substr(b);
+}
 bool keyOk(const std::string& k) {
     for (unsigned char ch : k) if (ch < 0x20 || ch == 0x7f) return false;
     return true;
@@ -351,6 +377,8 @@ constexpr size_t kMaxFinishedJobs = 200;
 constexpr size_t kMaxFinishedPerApp = 50;
 constexpr size_t kMaxFinishedBytes = 64u << 20;
 constexpr long long kFinishedKeepMs = 3600000;
+constexpr size_t kMaxFinishedBytesPerApp = 16u << 20;   // one app can't fill the global budget (0.2.9 review #3)
+constexpr long long kFinishedMinKeepMs = 60000;         // an app's newest answer stays this long for it to read
 }
 // may `me` (a named module) use this session? The owner and "<owner>_backend" always; for a session the
 // view opened for an intent, also the one module bound to it, binding the first that uses it (AG-R4-L1).
@@ -403,7 +431,7 @@ void AiGatewayCoreImpl::load() {
         const std::string id = jstr(c, "id"), preset = jstr(c, "preset"), url = trimSlash(jstr(c, "baseUrl"));
         if (id.empty() || id.size() > 64 || presetFor(preset).is_null()) continue;
         if (!startsWith(url, "http://") && !startsWith(url, "https://")) continue;
-        json k = {{"id", id}, {"preset", preset}, {"name", jstr(c, "name", id).substr(0, 120)}, {"baseUrl", url}, {"apiKey", keyOk(jstr(c, "apiKey")) ? jstr(c, "apiKey") : std::string()},
+        json k = {{"id", id}, {"preset", preset}, {"name", jstr(c, "name", id).substr(0, 120)}, {"baseUrl", url}, {"apiKey", keyOk(trimKey(jstr(c, "apiKey"))) ? trimKey(jstr(c, "apiKey")) : std::string()},
                   {"enabled", c.contains("enabled") && c["enabled"].is_boolean() ? c["enabled"].get<bool>() : true}};
         if (preset == "custom") {
             std::string t = jstr(c, "privacy", "standard");
@@ -572,10 +600,7 @@ std::string AiGatewayCoreImpl::saveConnector(std::string connectorJson) {
     // a key goes into an HTTP header: one with a line break or another control character could add
     // headers of its own, so it is refused (S8). Spaces around a pasted key are dropped.
     if (in.contains("apiKey") && in["apiKey"].is_string()) {
-        std::string k = in["apiKey"].get<std::string>();
-        while (!k.empty() && (k.back() == ' ' || k.back() == '\t' || k.back() == '\n' || k.back() == '\r')) k.pop_back();
-        size_t b = 0; while (b < k.size() && (k[b] == ' ' || k[b] == '\t' || k[b] == '\n' || k[b] == '\r')) b++;
-        k = k.substr(b);
+        std::string k = trimKey(in["apiKey"].get<std::string>());
         if (!keyOk(k)) return json({{"ok", false}, {"error", "the API key contains a line break or another control character"}}).dump();
         if (k.size() > 4096) return json({{"ok", false}, {"error", "the API key is too long"}}).dump();
         in["apiKey"] = k;
@@ -1181,20 +1206,44 @@ void AiGatewayCoreImpl::trimJobs() {
         ++it;
     }
     std::sort(done.begin(), done.end(), [](const auto& a, const auto& b) { return a->finishedMs < b->finishedMs; });
-    size_t total = 0;
-    std::map<std::string, size_t> perApp;
-    for (const auto& j : done) { total += j->keptBytes; perApp[j->caller]++; }
-    size_t count = done.size();
-    for (const auto& j : done) {
-        if (count <= kMaxFinishedJobs && total <= kMaxFinishedBytes && perApp[j->caller] <= kMaxFinishedPerApp) {
-            // this one may stay; an app further down may still be over its own count
-            bool anyAppOver = false;
-            for (const auto& kv : perApp) if (kv.second > kMaxFinishedPerApp) { anyAppOver = true; break; }
-            if (!anyAppOver) break;
-            continue;
+    // per app, oldest first: each app within its own count and bytes
+    std::map<std::string, std::vector<std::shared_ptr<Job>>> byApp;
+    for (const auto& j : done) byApp[j->caller].push_back(j);
+    struct Use { size_t n = 0, bytes = 0; };
+    std::map<std::string, Use> use;
+    size_t count = 0, total = 0;
+    for (auto& kv : byApp) {
+        auto& v = kv.second;
+        Use u; for (const auto& j : v) { u.n++; u.bytes += j->keptBytes; }
+        size_t at = 0;
+        while (at < v.size() && (u.n > kMaxFinishedPerApp || u.bytes > kMaxFinishedBytesPerApp)) {
+            m_jobs.erase(v[at]->id); u.n--; u.bytes -= v[at]->keptBytes; at++;
         }
+        v.erase(v.begin(), v.begin() + at);
+        use[kv.first] = u; count += u.n; total += u.bytes;
+    }
+    // over a global limit: take from the app holding the most, oldest first, so another app's flood can't
+    // push out an answer that was just finished and not yet read; an app's only, fresh answer (under a
+    // minute old) goes last (0.2.9 review #3)
+    while (count > kMaxFinishedJobs || total > kMaxFinishedBytes) {
+        // first choice: apps whose oldest kept answer isn't also their only, fresh one; if every app left
+        // holds just a fresh answer, the hard limits still win (the biggest holder goes first)
+        std::string pick;
+        for (int pass = 0; pass < 2 && pick.empty(); pass++) {
+            size_t most = 0;
+            for (auto& kv : byApp) {
+                auto& v = kv.second;
+                if (v.empty()) continue;
+                const bool freshOnly = v.size() == 1 && now - v.back()->finishedMs < kFinishedMinKeepMs;
+                if (pass == 0 && freshOnly) continue;
+                if (pick.empty() || use[kv.first].bytes > most) { most = use[kv.first].bytes; pick = kv.first; }
+            }
+        }
+        if (pick.empty()) break;
+        auto& v = byApp[pick];
+        auto j = v.front(); v.erase(v.begin());
         m_jobs.erase(j->id);
-        count--; total -= j->keptBytes; perApp[j->caller]--;
+        count--; total -= j->keptBytes; use[pick].n--; use[pick].bytes -= j->keptBytes;
     }
 }
 void AiGatewayCoreImpl::finishJob(std::shared_ptr<Job> j, const std::string& state, const std::string& error) {
@@ -1288,7 +1337,7 @@ std::string AiGatewayCoreImpl::openSession(std::string caller, std::string sessi
     if (m_sessions.size() >= kMaxSessions) return json({{"ok", false}, {"error", "too many open sessions - close some in AI Gateway"}, {"code", "busy"}}).dump();
     // one app can't take every session (AG-R2-4), sessions the view opened for an app's intent
     // included: those count for the app that asked (S4). Only the view's own are exempt.
-    if (appName(caller) != "ai_gateway") {
+    if (!(viewCaller() && appName(caller) == "ai_gateway")) {   // a module merely named ai_gateway is capped (0.2.9 review #1)
         const std::string me = appName(caller);
         size_t mine = 0;
         for (const auto& kv : m_sessions) if (kv.second->caller == me) mine++;
@@ -1768,7 +1817,7 @@ void AiGatewayCoreImpl::probeModule(const std::string& name, const std::string& 
                                   {"tools", m.contains("tools") && m["tools"].is_boolean() ? m["tools"] : json()},
                                   {"contextTokens", json()}};
                         // only the fields the gateway knows, each bounded (S7)
-                        if (m.contains("price") && (m["price"].is_number() || (m["price"].is_string() && m["price"].get<std::string>().size() <= 32))) e["price"] = m["price"];
+                        if (m.contains("price") && priceOk(m["price"])) e["price"] = m["price"];
                         if (m.contains("unit") && m["unit"].is_string()) e["unit"] = capText(m["unit"].get<std::string>(), 32);
                         // where the connector would send it (Routstr: the nodes offering this model, likeliest first)
                         if (m.contains("via") && m["via"].is_array()) {
@@ -1954,6 +2003,7 @@ struct AigwTest {
     static bool has(AiGatewayCoreImpl& c, const std::string& id);
     static std::string addFinished(AiGatewayCoreImpl& c, const std::string& app, size_t bytes, long long agoMs);
     static bool serverRunning(AiGatewayCoreImpl& c);
+    static size_t historyStart(const nlohmann::json& h, size_t budget, size_t maxMsgs);
 };
 size_t AigwTest::finished(AiGatewayCoreImpl& c, const std::string& app) {
     std::lock_guard<std::recursive_mutex> lk(c.m_mtx);
@@ -1979,4 +2029,5 @@ std::string AigwTest::addFinished(AiGatewayCoreImpl& c, const std::string& app, 
     return j->id;
 }
 bool AigwTest::serverRunning(AiGatewayCoreImpl& c) { std::lock_guard<std::recursive_mutex> lk(c.m_mtx); return c.m_server != nullptr; }
+size_t AigwTest::historyStart(const nlohmann::json& h, size_t budget, size_t maxMsgs) { return ::historyStart(h, budget, maxMsgs); }
 #endif

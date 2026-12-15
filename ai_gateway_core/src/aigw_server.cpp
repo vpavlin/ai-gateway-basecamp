@@ -19,7 +19,8 @@ namespace aigw {
 namespace {
 constexpr size_t kMaxRequest = 4u << 20;   // 4 MiB: long prompts, not uploads
 constexpr size_t kMaxHeader = 16u << 10;     // request line + headers
-constexpr int kMaxConnections = 32;          // a same-user process can't exhaust file descriptors
+constexpr int kMaxConnections = 256;         // a same-user process can't exhaust file descriptors; enough that a flood
+                                             // needs hundreds of connections inside a client's send gap (0.2.9 review #5)
 constexpr int kHeaderTimeoutMs = 5000;       // the headers must arrive within 5 s
 constexpr int kReadTimeoutMs = 30000;        // the whole request within 30 s (no slowloris)
 
@@ -74,6 +75,8 @@ bool LocalServer::start(int port, std::string& error) {
 // byte per connection lock the user's own client out (0.2.8 diff review).
 void LocalServer::accept() {
     while (QTcpSocket* s = m_srv->nextPendingConnection()) {
+        // connections already gone (timed out, answered, closed) leave the waiting list on every accept
+        m_waiting.erase(std::remove_if(m_waiting.begin(), m_waiting.end(), [](const Waiting& w) { return !w.sock; }), m_waiting.end());
         if (m_open >= kMaxConnections) {
             // read what the waiting connections have sent: the ones that pass the checks stop waiting
             const auto waiting = m_waiting;
@@ -101,6 +104,11 @@ void LocalServer::accept() {
         QTimer::singleShot(kReadTimeoutMs, s, [s, handled] { if (!*handled) { *handled = true; s->abort(); s->deleteLater(); } });
         auto onRead = [this, s, buf, handled, admitted, scanned, hdrEndAt, contentLength, method, path, chunked] {
             if (*handled) { s->readAll(); return; }
+            // answered before it passed the checks (401, 403, /health, …): it waits no more, so it is
+            // never what makes room for a newcomer (0.2.9 review #5)
+            struct Unwait { LocalServer* srv; QTcpSocket* s; const bool& handled; const bool& admitted;
+                ~Unwait() { if (handled && !admitted) for (auto it = srv->m_waiting.begin(); it != srv->m_waiting.end(); ++it) if (it->sock == s) { srv->m_waiting.erase(it); break; } } }
+                unwait{this, s, *handled, *admitted};
             const QByteArray in = s->readAll();
             buf->append(in.constData(), (size_t)in.size());
             if (*hdrEndAt == std::string::npos) {
