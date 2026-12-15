@@ -15,9 +15,13 @@ struct AigwTest {
     static std::string lastJobState(AiGatewayCoreImpl& c, const std::string& app);
     static size_t historyStart(const nlohmann::json& h, size_t budget, size_t maxMsgs);
     static size_t historyKeep(const nlohmann::json& h, size_t budget, size_t maxMsgs);
+    static void ageEndpointApp(AiGatewayCoreImpl& c, const std::string& app, long long agoMs);
+    static int serverBodies(AiGatewayCoreImpl& c, const std::string& app);
+    static size_t serverBodyBytes(AiGatewayCoreImpl& c);
 };
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QElapsedTimer>
 #include <QProcess>
 #include <QThread>
@@ -44,6 +48,7 @@ static void pump(int ms) {
     QElapsedTimer t; t.start();
     while (t.elapsed() < ms) { { logos::FakeEventLoop loop; QCoreApplication::processEvents(QEventLoop::AllEvents, 20); } QThread::msleep(5); }
 }
+static long long nowMsT() { return QDateTime::currentMSecsSinceEpoch(); }
 static bool waitUntil(std::function<bool()> f, int ms) {
     QElapsedTimer t; t.start();
     while (t.elapsed() < ms) { if (f()) return true; { logos::FakeEventLoop loop; QCoreApplication::processEvents(QEventLoop::AllEvents, 20); } QThread::msleep(5); }
@@ -561,7 +566,7 @@ int main(int argc, char** argv) {
         pump(300);
         // AG-R2-8: an app doesn't learn where the keys are
         as(logos::CallerKind::Module, "some_app");
-        CHECK(!J(core.about()).contains("dataDir") && J(core.about()).value("version", "") == "0.2.12", "AG-R2-8: about() gives an app the version, not the data directory");
+        CHECK(!J(core.about()).contains("dataDir") && J(core.about()).value("version", "") == "0.2.13", "AG-R2-8: about() gives an app the version, not the data directory");
         view();
         CHECK(J(core.about()).contains("dataDir"), "the view still sees it");
     }
@@ -1087,6 +1092,13 @@ int main(int argc, char** argv) {
             th->wait(); delete th;
             return out;
         };
+        // the view's answer, for the request it was shown (requestedAt as listed)
+        auto listOf = [&](AiGatewayCoreImpl& c) { view(); json l = J(c.endpointApps()); return l.contains("apps") ? l["apps"] : json::array(); };
+        auto shownAt = [&](AiGatewayCoreImpl& c, const std::string& app) {
+            for (auto& e : listOf(c)) if (e.value("app", "") == app) return std::to_string(e.value("requestedAt", 0LL));
+            return std::string("0");
+        };
+        auto decide = [&](AiGatewayCoreImpl& c, const std::string& app, const std::string& d) { const std::string at = shownAt(c, app); view(); return J(c.decideEndpointApp(app, d, at)); };
         const std::string P = "18830";
         const std::string url = "http://127.0.0.1:" + P + "/v1/chat/completions";
         view();
@@ -1118,7 +1130,7 @@ int main(int argc, char** argv) {
         as(logos::CallerKind::Module, "agent_app");
         json a = J(core.localEndpoint("Run my \xE2\x80\xAE" "coding\x07 agent\n\n   loop \xE2\x80\x8B" + std::string(400, 'x')));
         CHECK(!a.value("ok", true) && a.value("code", "") == "needs_approval" && !a.contains("token"), "EP: an app that asks gets needs_approval, no token: " + a.dump());
-        CHECK(!J(core.endpointApps()).value("ok", true) && !J(core.decideEndpointApp("agent_app", "allow")).value("ok", true) && !J(core.revokeEndpointApp("agent_app")).value("ok", true),
+        CHECK(!J(core.endpointApps()).value("ok", true) && !J(core.decideEndpointApp("agent_app", "allow", "0")).value("ok", true) && !J(core.revokeEndpointApp("agent_app")).value("ok", true),
               "EP: an app can't list, allow or revoke endpoint apps");
         CHECK(!J(core.rotateAppToken("agent_app")).value("ok", true), "EP: an app not allowed yet can't get a token by rotating");
         view();
@@ -1139,13 +1151,13 @@ int main(int argc, char** argv) {
         as(logos::CallerKind::Module, "denied_app");
         CHECK(J(core.localEndpoint("please")).value("code", "") == "needs_approval", "EP: a second app asks");
         view();
-        CHECK(J(core.decideEndpointApp("denied_app", "maybe")).value("ok", true) == false && J(core.decideEndpointApp("denied_app", "deny")).value("ok", false), "EP: the user denies it");
+        { json dm = decide(core, "denied_app", "maybe"), dd = decide(core, "denied_app", "deny"); CHECK(dm.value("ok", true) == false && dd.value("ok", false), "EP: the user denies it: " + dm.dump() + " " + dd.dump()); }
         as(logos::CallerKind::Module, "denied_app");
         CHECK(J(core.localEndpoint("please")).value("code", "") == "denied", "EP: a denied app gets denied, also when it asks again");
 
         // allow: the endpoint turns on
         view();
-        json dec = J(core.decideEndpointApp("agent_app", "allow"));
+        json dec = decide(core, "agent_app", "allow");
         CHECK(dec.value("ok", false) && dec.value("endpointTurnedOn", false), "EP: allowing an app turns the endpoint on");
         CHECK(waitUntil([&] { return J(core.serverInfo()).value("running", false); }, 3000), "EP: the endpoint runs");
         as(logos::CallerKind::Module, "agent_app");
@@ -1156,7 +1168,7 @@ int main(int argc, char** argv) {
         as(logos::CallerKind::Module, "app_b");
         core.localEndpoint("b");
         view();
-        core.decideEndpointApp("app_b", "allow");
+        decide(core, "app_b", "allow");
         const std::string shared = J(core.serverInfo()).value("token", "");
         const std::string eaDump = J(core.endpointApps()).dump() + J(core.settings()).dump();
         CHECK(eaDump.find(tokA) == std::string::npos && eaDump.find("aigw-app-") == std::string::npos, "EP: the view's lists never carry an app's token");
@@ -1274,8 +1286,187 @@ int main(int argc, char** argv) {
             CHECK(st["app_b"] == "approved" && st["denied_app"] == "denied" && st["agent_app"] == "pending", "EP: endpoint apps survive a restart");
             for (int i = 0; i < 30; i++) { as(logos::CallerKind::Module, "flood_" + std::to_string(i)); again.localEndpoint("x"); }
             as(logos::CallerKind::Module, "flood_99");
-            CHECK(J(again.localEndpoint("x")).value("code", "") == "busy", "EP: no more than 20 apps wait for the user at once");
+            CHECK(J(again.localEndpoint("x")).value("code", "") == "too_many_requests", "EP: no more than 20 apps wait for the user at once (code too_many_requests)");
             view();
+        }
+
+        // ===== 0.2.12 review (probes P1-P8 and the fixes) =====
+        std::printf("local endpoint, 0.2.12 review:\n");
+        {
+            const std::string data = std::string(getenv("AIGW_TEST_TMP")) + "/aigw-test-data";
+            view();
+            core.revokeEndpointApp("agent_app");   // nobody asking: the requests below are the only ones
+            // P1: the banner shows the OLDEST request; a newer one can't take its place
+            as(logos::CallerKind::Module, "legit_app"); core.localEndpoint("Legit reason");
+            pump(30);
+            as(logos::CallerKind::Module, "evil_app"); core.localEndpoint("Legit reason");
+            view();
+            json ea = J(core.endpointApps());
+            CHECK(ea["next"].is_object() && ea["next"].value("app", "") == "legit_app", "P1: the banner's request is the oldest one asking: " + ea["next"].dump());
+            bool sorted = true;
+            for (size_t i = 1; i < ea["apps"].size(); i++) if (ea["apps"][i - 1].value("app", "") > ea["apps"][i].value("app", "")) sorted = false;
+            CHECK(sorted && ea["apps"].size() >= 4, "P1: the list is sorted by name (an entry never moves when another changes state)");
+            // P2: the first reason stays while the user hasn't answered
+            as(logos::CallerKind::Module, "legit_app");
+            CHECK(J(core.localEndpoint("Totally different text now")).value("code", "") == "needs_approval", "P2: asking again: still needs_approval");
+            view();
+            std::string r2; for (auto& e : listOf(core)) if (e.value("app", "") == "legit_app") r2 = e.value("reason", "");
+            CHECK(r2 == "Legit reason", "P2: the reason shown is the first one, a later call doesn't replace it: " + r2);
+            // decideEndpointApp refuses an answer to a request that isn't the one shown
+            const std::string shownLegit = shownAt(core, "legit_app");
+            core.revokeEndpointApp("legit_app");
+            pump(5);
+            as(logos::CallerKind::Module, "legit_app"); core.localEndpoint("Now something else entirely");
+            view();
+            json ch = J(core.decideEndpointApp("legit_app", "allow", shownLegit));
+            CHECK(!ch.value("ok", true) && ch.value("code", "") == "changed", "click-swap: an answer to a request that changed since it was shown: code changed: " + ch.dump());
+            CHECK(J(core.decideEndpointApp("legit_app", "allow", "")).value("code", "") == "changed" && J(core.decideEndpointApp("legit_app", "allow", "12x")).value("code", "") == "changed",
+                  "click-swap: a missing or malformed requestedAt is refused too");
+            std::string stL; for (auto& e : listOf(core)) if (e.value("app", "") == "legit_app") stL = e.value("state", "");
+            CHECK(stL == "pending", "click-swap: nothing was decided");
+            CHECK(decide(core, "legit_app", "deny").value("ok", false), "click-swap: the answer to the request shown is taken");
+            // P4: Allow on a denied entry (the Settings list) turns the endpoint on: the core says so for the view's notice
+            core.setSettings(R"({"server":{"enabled":false}})");
+            waitUntil([&] { return !J(core.serverInfo()).value("running", true); }, 3000);
+            json d4 = decide(core, "denied_app", "allow");
+            CHECK(d4.value("ok", false) && d4.value("endpointTurnedOn", false), "P4: Allow on a denied entry reports endpointTurnedOn (the view shows the notice before): " + d4.dump());
+            CHECK(waitUntil([&] { return J(core.serverInfo()).value("running", false); }, 3000), "P4: the endpoint runs");
+            // P3: a body's "caller" field doesn't move usage between apps
+            decide(core, "evil_app", "allow");
+            as(logos::CallerKind::Module, "evil_app"); const std::string te = J(core.localEndpoint("x")).value("token", "");
+            view();
+            auto reqs = [&](const std::string& a) { json u = J(core.usage()); return u["apps"].contains(a) ? u["apps"][a].value("requests", 0LL) : 0LL; };
+            const long long lb = reqs("legit_app"), eb = reqs("evil_app");
+            const std::string o3 = offThread("curl -s -m 15 -w '\\n%{http_code}' -H 'Authorization: Bearer " + te + "' -H 'Content-Type: application/json' -d '" +
+                json({{"model", model}, {"caller", "legit_app"}, {"messages", json::array({json({{"role", "user"}, {"content", "x"}})})}}).dump() + "' " + url);
+            view();
+            CHECK(code(o3) == "200" && reqs("legit_app") == lb && reqs("evil_app") == eb + 1, "P3: a body's caller field doesn't move usage: counted for the token's app");
+            // P5: names that read as AI Gateway itself
+            for (const char* n : {"ai-gateway", "AI_Gateway.core", "aigateway2", "Ai.Gate-Way_x", "ai_gateway_backend"}) {
+                as(logos::CallerKind::Module, n);
+                CHECK(J(core.localEndpoint("AI Gateway needs this to keep working")).value("code", "") == "not_an_app", std::string("P5: a name that reads as the gateway is refused: ") + n);
+            }
+            as(logos::CallerKind::Module, "my_ai_gateway_client");
+            CHECK(J(core.localEndpoint("x")).value("code", "") == "needs_approval", "P5: a name that only contains it may ask");
+            view(); core.revokeEndpointApp("my_ai_gateway_client");
+            // P6: denied entries don't fill the cap for ever: the oldest makes room, a new app is asked
+            for (int i = 0; i < 120; i++) {
+                as(logos::CallerKind::Module, "spam_" + std::to_string(i)); core.localEndpoint("x");
+                decide(core, "spam_" + std::to_string(i), "deny");
+            }
+            as(logos::CallerKind::Module, "new_legit");
+            json p6 = J(core.localEndpoint("x"));
+            CHECK(p6.value("code", "") == "needs_approval", "P6: after 120 denied apps a new app is still asked: " + p6.dump());
+            view();
+            json e6 = J(core.endpointApps());
+            size_t answered = 0; bool spam0 = false, spam119 = false, legitKept = false;
+            for (auto& e : e6["apps"]) {
+                if (!e.value("asking", false)) answered++;
+                if (e.value("app", "") == "spam_0") spam0 = true;
+                if (e.value("app", "") == "spam_119") spam119 = true;
+                if (e.value("app", "") == "evil_app" && e.value("state", "") == "approved") legitKept = true;
+            }
+            CHECK(answered <= 100 && !spam0 && spam119 && legitKept, "P6: at most 100 answered entries; the oldest denied went, allowed apps stay (" + std::to_string(answered) + ")");
+            // the asking cap: too_many_requests, counted for the view
+            for (int i = 0; i < 25; i++) { as(logos::CallerKind::Module, "ask_" + std::to_string(i)); core.localEndpoint("x"); }
+            as(logos::CallerKind::Module, "ask_24");
+            json tm = J(core.localEndpoint("x"));
+            CHECK(tm.value("code", "") == "too_many_requests" && tm.value("error", "").find("20 apps are already waiting") != std::string::npos, "too many asking: code too_many_requests, an accurate message: " + tm.dump());
+            view();
+            json e7 = J(core.endpointApps());
+            CHECK(e7.value("asking", 0) == 20 && e7.value("maxAsking", 0) == 20 && e7.value("refused", 0) == 6 && e7.value("refusedCalls", 0) == 7,
+                  "the view learns how many requests couldn't be shown (6 apps, 7 calls): " + json({{"asking", e7["asking"]}, {"refused", e7["refused"]}, {"refusedCalls", e7["refusedCalls"]}}).dump());
+            for (int i = 0; i < 25; i++) core.revokeEndpointApp("ask_" + std::to_string(i));
+            core.revokeEndpointApp("new_legit");
+            // P7 / P8: settings.json private; tokens never in the view's list
+            CHECK(sh("stat -c %a '" + data + "/settings.json'").substr(0, 3) == "600" && sh("stat -c %a '" + data + "'").substr(0, 3) == "700", "P7: settings.json 0600 in a 0700 directory");
+            CHECK(J(core.endpointApps()).dump().find("aigw-app-") == std::string::npos, "P8: the view's list carries no token");
+
+            // stale approvals: unused for 90 days -> asked again, the token stops
+            CHECK(code(post(te, "fresh")) == "200", "expiry: evil_app's token works while used");
+            AigwTest::ageEndpointApp(core, "evil_app", 91LL * 24 * 3600 * 1000);
+            CHECK(code(post(te, "stale")) == "401", "expiry: an approval unused for 91 days stops working (401)");
+            as(logos::CallerKind::Module, "evil_app");
+            CHECK(J(core.localEndpoint("x")).value("code", "") == "needs_approval", "expiry: the app is asked about again");
+            view();
+            decide(core, "evil_app", "allow");
+            as(logos::CallerKind::Module, "evil_app"); const std::string te2 = J(core.localEndpoint("x")).value("token", "");
+            CHECK(!te2.empty() && te2 != te && code(post(te2, "x")) == "200", "expiry: allowed again, a new token");
+            AigwTest::ageEndpointApp(core, "evil_app", 89LL * 24 * 3600 * 1000);
+            CHECK(code(post(te2, "x")) == "200", "expiry: 89 days unused still works (and counts as a use)");
+            view();
+            json lu; for (auto& e : listOf(core)) if (e.value("app", "") == "evil_app") lu = e["lastUsedAt"];
+            CHECK(lu.is_number() && nowMsT() - lu.get<long long>() < 60000, "expiry: the use is recorded (lastUsedAt)");
+
+            // connection hogging: at most 8 bodies on their way per app, 64 MB promised over all
+            as(logos::CallerKind::Module, "legit_app"); core.localEndpoint("x");   // its denied entry made room above
+            decide(core, "legit_app", "allow");
+            as(logos::CallerKind::Module, "legit_app"); const std::string tl = J(core.localEndpoint("x")).value("token", "");
+            view();
+            const std::string sharedNow = J(core.serverInfo()).value("token", "");
+            {
+                // evil_app: 9 small bodies (8 held, 8000 bytes); legit_app: 8 of 4 MiB (32 MiB); the shared token: 8 of
+                // 4 MiB - 7 fit (60 MiB + 8000), the 8th would pass 64 MB; one more shared: over 64 MB too
+                const std::string four = std::to_string(4u << 20);
+                json b = J(offThread("python3 '" + dir + "/bodies.py' " + P + " " + te2 + ":9:1000 " + tl + ":8:" + four + " " + sharedNow + ":8:" + four + " " + sharedNow + ":1:" + four));
+                auto codesOf = [&](size_t g) { std::string c; if (b.is_array() && g < b.size()) for (auto& x : b[g]) c += (x.get<std::string>().empty() ? "-" : x.get<std::string>()) + ","; return c; };
+                CHECK(codesOf(0) == "-,-,-,-,-,-,-,-,429,", "6: the 9th body on its way for one app gets 429: " + codesOf(0));
+                CHECK(codesOf(1) == "-,-,-,-,-,-,-,-,", "6: another app's 8 aren't held up: " + codesOf(1));
+                CHECK(codesOf(2) == "-,-,-,-,-,-,-,429," && codesOf(3) == "429,", "6: 64 MB promised over all apps: the rest get 429 (" + codesOf(2) + " " + codesOf(3) + ")");
+            }
+            CHECK(waitUntil([&] { return AigwTest::serverBodies(core, "evil_app") == 0 && AigwTest::serverBodies(core, "legit_app") == 0 && AigwTest::serverBodyBytes(core) == 0; }, 5000),
+                  "6: the places are given back when the clients go");
+            CHECK(code(post(te2, "after")) == "200", "6: and the app is served again");
+            core.revokeEndpointApp("legit_app");
+
+            // at a start: an allowed app that isn't installed any more goes back to pending (token gone);
+            // display names from package_manager; no list, or a list without the gateway: nothing changes
+            core.setSettings(R"({"server":{"enabled":false}})");
+            waitUntil([&] { return !J(core.serverInfo()).value("running", true); }, 3000);
+            {
+                AiGatewayCoreImpl again;   // package_manager doesn't answer
+                again.fakeStart(); pump(400);
+                std::string st; for (auto& e : listOf(again)) if (e.value("app", "") == "evil_app") st = e.value("state", "");
+                CHECK(st == "approved", "installed: package_manager doesn't answer: approvals stay (the 90-day expiry remains)");
+            }
+            {
+                AiGatewayCoreImpl again;
+                again.modules().installed = json::array({json({{"name", "app_b"}})});   // a list without the gateway itself isn't believed
+                again.fakeStart(); pump(400);
+                std::string st; for (auto& e : listOf(again)) if (e.value("app", "") == "evil_app") st = e.value("state", "");
+                CHECK(st == "approved", "installed: a list that doesn't hold the gateway itself is not used");
+            }
+            {
+                AiGatewayCoreImpl again;
+                again.modules().installed = json::array({json({{"name", "ai_gateway_core"}, {"version", "0.2.13"}}), json({{"name", "app_b"}, {"displayName", "App Bee"}}),
+                                                         json({{"name", "denied_app"}, {"displayName", "AI  Gateway"}})});
+                again.fakeStart(); pump(400);
+                json ag = J(again.endpointApps());
+                json ev, ab, da; for (auto& e : ag["apps"]) { if (e.value("app", "") == "evil_app") ev = e; if (e.value("app", "") == "app_b") ab = e; if (e.value("app", "") == "denied_app") da = e; }
+                CHECK(ev.value("state", "") == "pending" && !ev.value("asking", true) && ev.value("reask", "") == "not_installed", "installed: an allowed app absent at a start is pending again: " + ev.dump());
+                CHECK(sh("grep -c '" + te2 + "' '" + data + "/settings.json'").substr(0, 1) == "0", "installed: its old token is gone");
+                CHECK(ag["next"].is_null(), "installed: no banner until the app asks again");
+                CHECK(ab.value("state", "") == "approved" && ab.value("displayName", "") == "App Bee", "installed: an installed app stays allowed; its package's display name is shown");
+                CHECK(!da.contains("displayName"), "installed: a display name that reads as AI Gateway isn't shown");
+                as(logos::CallerKind::Module, "evil_app");
+                CHECK(J(again.localEndpoint("back again")).value("code", "") == "needs_approval", "installed: the app asks again");
+                view();
+                json ag2 = J(again.endpointApps());
+                CHECK(ag2["next"].is_object() && ag2["next"].value("app", "") == "evil_app" && ag2["next"].value("reason", "") == "back again", "installed: now the user is asked: " + ag2["next"].dump());
+            }
+            {
+                AiGatewayCoreImpl again;   // aged approvals are dropped when settings are read
+                again.fakeStart(); pump(100);
+                view();
+                AigwTest::ageEndpointApp(again, "app_b", 100LL * 24 * 3600 * 1000);
+            }
+            {
+                AiGatewayCoreImpl again;
+                again.fakeStart(); pump(100);
+                view();
+                bool has = false; for (auto& e : listOf(again)) if (e.value("app", "") == "app_b") has = true;
+                CHECK(!has, "expiry: an approval unused for 100 days is dropped at a start");
+            }
         }
     }
 

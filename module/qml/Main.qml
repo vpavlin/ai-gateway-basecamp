@@ -36,7 +36,17 @@ Item {
     // the core's own state: {dataError} when it has no private data directory (nothing is saved then)
     property var aboutObj: ({})
     property var serverObj: ({})
-    property var endpointApps: []       // apps that asked for the local endpoint: [{app, state, reason, requestedAt, decidedAt, lastUsedAt}]
+    property var endpointApps: []       // apps that asked for the local endpoint, sorted by name: [{app, displayName, state, asking, reason, requestedAt, decidedAt, lastUsedAt, reask}]
+    property var endpointNext: null     // the oldest request still asking (the core picks it): what the banner shows next
+    property int endpointAsking: 0
+    property int endpointRefused: 0     // apps that couldn't ask this run (too many were waiting)
+    // The banner's request is copied when it is shown and stays as it was until the user answers it (or it
+    // stops asking): nothing can change what is under the cursor. Allow waits ~1 s after the banner's
+    // content changes, and the Settings list's Allow buttons after its set of apps changes.
+    property var epShown: null
+    property bool epArmed: false
+    property string epListKey: ""
+    property bool epListArmed: true
     property var usageObj: ({})
     property var sessionList: []
     // remote (non-local) providers: hidden until the user has read the warning once (settings.remoteAcknowledged)
@@ -159,16 +169,42 @@ Item {
     // Apps that asked to use the local endpoint (localEndpoint in the core). Polled on its own timer, so a
     // request shows up even while an answer streams; never a blocking call (the backend answers later).
     function loadEndpointApps() {
-        call("endpointApps", [], function (r) { var v = parse(r); if (v && v.ok && Array.isArray(v.apps)) endpointApps = v.apps })
+        call("endpointApps", [], function (r) {
+            var v = parse(r)
+            if (!v || !v.ok || !Array.isArray(v.apps)) return
+            endpointApps = v.apps
+            endpointNext = v.next || null
+            endpointAsking = v.asking || 0
+            endpointRefused = v.refused || 0
+            // the banner keeps what it shows while that request still asks, unchanged
+            var still = epShown && v.apps.some(function (a) { return a.app === epShown.app && a.asking && a.requestedAt === epShown.requestedAt })
+            if (!still) showEndpointRequest(endpointNext)
+            var key = v.apps.map(function (a) { return a.app + ":" + a.state }).join(",")
+            if (key !== epListKey) { epListKey = key; epListArmed = false; epListArmTimer.restart() }
+        })
     }
-    function pendingEndpointApps() { return endpointApps.filter(function (a) { return a.state === "pending" }) }
-    function decideEndpoint(app, decision) {
-        call("decideEndpointApp", [app, decision], function (r) {
+    function showEndpointRequest(req) {
+        var same = req && epShown && req.app === epShown.app && req.requestedAt === epShown.requestedAt
+        if (same) return
+        epShown = req ? JSON.parse(JSON.stringify(req)) : null
+        epArmed = false
+        if (epShown) epArmTimer.restart()
+    }
+    function pendingEndpointApps() { return endpointApps.filter(function (a) { return a.asking }) }
+    function appLabel(a) { return a ? (a.displayName ? a.displayName + " (" + a.app + ")" : a.app) : "" }
+    // the answer is for the request the user saw: the core refuses it (code "changed") if it isn't that one
+    function decideEndpoint(app, decision, requestedAt) {
+        call("decideEndpointApp", [app, decision, String(requestedAt || 0)], function (r) {
             var v = parse(r) || {}
-            if (!v.ok) toast(v.error || "Couldn't save the answer")
+            if (!v.ok) toast(v.code === "changed" ? app + "'s request changed - look at it again" : (v.error || "Couldn't save the answer"))
             else if (decision === "allow") toast(v.endpointTurnedOn ? app + " may use the endpoint (it is on now)" : app + " may use the endpoint")
+            if (epShown && epShown.app === app) { epShown = null; epArmed = false }
             loadEndpointApps(); refresh()
         })
+    }
+    // what Allow does when the endpoint is off, the same words in the banner and in the Settings list
+    function endpointOffNotice() {
+        return "The endpoint is off: allowing turns it on, so tools that hold the shared token (Settings -> Local endpoint) work again too. "
     }
     function revokeEndpoint(app) {
         call("revokeEndpointApp", [app], function (r) { var v = parse(r) || {}; toast(v.ok ? app + " can no longer use the endpoint" : (v.error || "Couldn't revoke")); loadEndpointApps() })
@@ -469,6 +505,8 @@ Item {
     Timer { id: toastTimer; interval: 3500; onTriggered: root.toastMsg = "" }
     Timer { interval: 4000; running: true; repeat: true; onTriggered: if (!root.chatJob && !root.intentJob) root.refresh() }
     Timer { interval: 4000; running: true; repeat: true; onTriggered: root.loadEndpointApps() }
+    Timer { id: epArmTimer; interval: 1000; onTriggered: root.epArmed = true }
+    Timer { id: epListArmTimer; interval: 1000; onTriggered: root.epListArmed = true }
     Component.onCompleted: {
         call("presets", [], function (r) { var v = parse(r); if (v) presetList = v })
         loadChats()
@@ -931,9 +969,13 @@ Item {
                     }
                     Text { textFormat: Text.PlainText; text: "Apps using the endpoint"; color: root.cText; font.bold: true; Layout.topMargin: 10 }
                     Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: 12
-                           text: root.endpointApps.length === 0
-                                 ? "No app has asked yet. An app that runs its own AI agent can ask to use the endpoint; you decide here. Each allowed app gets a token of its own, never the one above."
-                                 : "Each allowed app has a token of its own: its requests count as the app (usage, limits, your instructions for it). Revoke stops its token at once." }
+                           text: (root.endpointApps.length === 0 ? "No app has asked yet. An app that runs its own AI agent can ask to use the endpoint; you decide here. " : "")
+                                 + "Each allowed app gets a token of its own: you decide which apps may use the endpoint, their requests count as the app (usage, limits, your instructions for it), and Revoke stops its token at once. "
+                                 + "It doesn't keep apps apart: Basecamp doesn't sandbox modules, so an app could read another's token. Only install apps you trust. "
+                                 + "An app that hasn't used the endpoint for 90 days, or wasn't installed when AI Gateway started, is asked about again." }
+                    Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cWarn; font.pixelSize: 12; visible: root.endpointRefused > 0
+                           text: root.endpointRefused + (root.endpointRefused === 1 ? " request couldn't be shown" : " requests couldn't be shown") + ": "
+                                 + root.endpointAsking + " apps were already waiting for your answer. Those apps can ask again once you have answered." }
                     Repeater {
                         model: root.endpointApps
                         delegate: Rectangle {
@@ -942,21 +984,33 @@ Item {
                             ColumnLayout {
                                 id: epCol; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 10; spacing: 4
                                 RowLayout {
-                                    Text { textFormat: Text.PlainText; text: modelData.app; color: root.cText; font.bold: true }
+                                    Text { textFormat: Text.PlainText; text: root.appLabel(modelData); color: root.cText; font.bold: true }
                                     Text { textFormat: Text.PlainText; font.pixelSize: 12
                                            color: modelData.state === "approved" ? root.cGood : modelData.state === "denied" ? root.cBad : root.cWarn
-                                           text: modelData.state === "approved" ? "Allowed" : modelData.state === "denied" ? "Denied" : "Waiting for you" }
+                                           text: modelData.state === "approved" ? "Allowed" : modelData.state === "denied" ? "Denied"
+                                                 : modelData.asking ? "Waiting for you" : "Not asking now (it wasn't installed when AI Gateway started)" }
                                 }
                                 Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: 12; visible: !!modelData.reason
                                        text: "\u201c" + modelData.reason + "\u201d" }
-                                Text { textFormat: Text.PlainText; color: root.cTert; font.pixelSize: 11; visible: modelData.state === "approved"
-                                       text: "Last used: " + root.whenText(modelData.lastUsedAt) }
+                                // always one line here, whatever the state: an answer doesn't change the entry's height
+                                Text { textFormat: Text.PlainText; color: root.cTert; font.pixelSize: 11
+                                       text: modelData.state === "approved" ? "Last used: " + root.whenText(modelData.lastUsedAt)
+                                             : modelData.state === "denied" ? "Denied: " + root.whenText(modelData.decidedAt)
+                                             : "Asked: " + (modelData.requestedAt ? root.whenText(modelData.requestedAt) : "not since AI Gateway started") }
+                                Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cWarn; font.pixelSize: 12
+                                       visible: modelData.state !== "approved" && !root.serverObj.enabled
+                                       text: root.endpointOffNotice() }
+                                // the answer buttons on the left, an allowed app's buttons on the right: Allow and
+                                // New token / Revoke never take the same place
                                 RowLayout {
-                                    Btn { visible: modelData.state !== "approved"; primary: modelData.state === "pending"; text: "Allow"; onClicked: root.decideEndpoint(modelData.app, "allow") }
-                                    Btn { visible: modelData.state === "pending"; text: "Deny"; onClicked: root.decideEndpoint(modelData.app, "deny") }
+                                    Layout.fillWidth: true
+                                    Btn { visible: modelData.state !== "approved"; primary: modelData.asking; enabled: root.epListArmed
+                                          text: "Allow " + modelData.app; onClicked: root.decideEndpoint(modelData.app, "allow", modelData.requestedAt) }
+                                    Btn { visible: modelData.state === "pending"; text: "Deny"; onClicked: root.decideEndpoint(modelData.app, "deny", modelData.requestedAt) }
+                                    Btn { visible: modelData.state === "denied"; text: "Forget"; onClicked: root.revokeEndpoint(modelData.app) }
+                                    Item { Layout.fillWidth: true }
                                     Btn { visible: modelData.state === "approved"; text: "New token"; onClicked: root.rotateEndpoint(modelData.app) }
                                     Btn { visible: modelData.state === "approved"; text: "Revoke"; onClicked: root.revokeEndpoint(modelData.app) }
-                                    Btn { visible: modelData.state === "denied"; text: "Forget"; onClicked: root.revokeEndpoint(modelData.app) }
                                 }
                             }
                         }
@@ -1152,10 +1206,13 @@ Item {
         }
     }
 
-    // An app asks to use the local endpoint: shown over every page until the user answers
+    // An app asks to use the local endpoint: shown over every page until the user answers. It shows the
+    // OLDEST request (a newer one can't take its place), copied when shown: its content doesn't change
+    // under the cursor, and Allow (labelled with the app) waits ~1 s after the content changed.
     Rectangle {
         id: epAsk
-        property var req: root.pendingEndpointApps().length ? root.pendingEndpointApps()[0] : null
+        objectName: "epAsk"
+        property var req: root.epShown
         visible: req !== null
         anchors.top: parent.top; anchors.topMargin: 12; anchors.left: parent.left; anchors.leftMargin: 216; anchors.right: parent.right; anchors.rightMargin: 16
         radius: 8; color: root.cRaised; border.color: root.cAccent
@@ -1163,14 +1220,16 @@ Item {
         ColumnLayout {
             id: askCol; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 12; spacing: 6
             Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cText; font.pixelSize: 14
-                   text: epAsk.req ? epAsk.req.app + " wants to use AI through the local endpoint" + (epAsk.req.reason ? ": " + epAsk.req.reason : "") : "" }
+                   text: epAsk.req ? root.appLabel(epAsk.req) + " wants to use AI through the local endpoint" + (epAsk.req.reason ? ": " + epAsk.req.reason : "") : "" }
             Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: 12
                    text: "If you allow it, the app gets a token of its own for the OpenAI endpoint on this computer and can send requests to your models without asking again; they count as the app. "
-                         + (root.serverObj.enabled ? "" : "The endpoint is off: allowing turns it on. ") + "You can revoke it in Settings."
-                         + (root.pendingEndpointApps().length > 1 ? " (" + (root.pendingEndpointApps().length - 1) + " more waiting)" : "") }
+                         + (root.serverObj.enabled ? "" : root.endpointOffNotice()) + "You can revoke it in Settings."
+                         + (root.endpointAsking > 1 ? " (" + (root.endpointAsking - 1) + " more waiting)" : "")
+                         + (root.endpointRefused > 0 ? " " + root.endpointRefused + (root.endpointRefused === 1 ? " request couldn't be shown." : " requests couldn't be shown.") : "") }
             RowLayout {
-                Btn { primary: true; text: "Allow"; onClicked: root.decideEndpoint(epAsk.req.app, "allow") }
-                Btn { text: "Deny"; onClicked: root.decideEndpoint(epAsk.req.app, "deny") }
+                Btn { objectName: "epAllow"; primary: true; enabled: root.epArmed; text: epAsk.req ? "Allow " + epAsk.req.app : "Allow"
+                      onClicked: root.decideEndpoint(epAsk.req.app, "allow", epAsk.req.requestedAt) }
+                Btn { text: "Deny"; onClicked: root.decideEndpoint(epAsk.req.app, "deny", epAsk.req.requestedAt) }
             }
         }
     }

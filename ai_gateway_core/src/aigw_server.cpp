@@ -24,6 +24,8 @@ constexpr int kMaxConnections = 256;         // a same-user process can't exhaus
                                              // needs hundreds of connections inside a client's send gap (0.2.9 review #5)
 constexpr int kHeaderTimeoutMs = 5000;       // the headers must arrive within 5 s
 constexpr int kReadTimeoutMs = 30000;        // the whole request within 30 s (no slowloris)
+constexpr int kMaxBodiesPerApp = 8;          // bodies still on their way, per token's app
+constexpr size_t kMaxBodyBytes = 64u << 20;  // bytes promised by the bodies still on their way, all apps together
 
 std::string lower(std::string s) { std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); }); return s; }
 void send(QTcpSocket* s, int status, const char* reason, const std::string& ctype, const std::string& body) {
@@ -68,6 +70,14 @@ void LocalServer::dropApp(const std::string& app) {
         ++it;
     }
     for (QTcpSocket* s : gone) { s->abort(); s->deleteLater(); }
+}
+
+void LocalServer::releaseBody(BodySlot& b) {
+    if (!b.held) return;
+    b.held = false;
+    m_bodyBytes -= std::min(m_bodyBytes, b.bytes);
+    auto it = m_bodiesOpen.find(b.app);
+    if (it != m_bodiesOpen.end() && --it->second <= 0) m_bodiesOpen.erase(it);
 }
 
 bool LocalServer::start(int port, std::string& error) {
@@ -118,10 +128,13 @@ void LocalServer::accept() {
         auto method = std::make_shared<std::string>(), path = std::make_shared<std::string>();
         auto chunked = std::make_shared<bool>(false);
         auto bearer = std::make_shared<std::string>(), app = std::make_shared<std::string>();   // the token, and the app it belongs to
+        auto body = std::make_shared<BodySlot>();   // its place among the bodies on their way, while it holds one
+        // the place is given back when the body is in, or when the socket goes (timeout, drop, client gone)
+        QObject::connect(s, &QObject::destroyed, m_srv, [this, body] { releaseBody(*body); });
         QObject::connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
         QTimer::singleShot(kHeaderTimeoutMs, s, [s, handled, admitted] { if (!*handled && !*admitted) { *handled = true; s->abort(); s->deleteLater(); } });
         QTimer::singleShot(kReadTimeoutMs, s, [s, handled] { if (!*handled) { *handled = true; s->abort(); s->deleteLater(); } });
-        auto onRead = [this, s, buf, handled, admitted, scanned, hdrEndAt, contentLength, method, path, chunked, counted, bearer, app] {
+        auto onRead = [this, s, buf, handled, admitted, scanned, hdrEndAt, contentLength, method, path, chunked, counted, bearer, app, body] {
             if (*handled) { s->readAll(); return; }
             // answered before it passed the checks (401, 403, /health, …): it waits no more, so it is
             // never what makes room for a newcomer (0.2.9 review #5)
@@ -189,6 +202,18 @@ void LocalServer::accept() {
             if (*chunked) { *handled = true; sendError(s, 411, "Length Required", "chunked request bodies aren't supported: send the body with a Content-Length", "invalid_request_error"); return; }
             if (cl > kMaxRequest) { *handled = true; sendError(s, 413, "Payload Too Large", "request too large", "invalid_request_error"); return; }
             *contentLength = cl;
+            // a body still to come holds a place (and its Content-Length in memory) until it is in
+            if (buf->size() < hdrEnd + 4 + cl) {
+                if (m_bodiesOpen[*app] >= kMaxBodiesPerApp || m_bodyBytes + cl > kMaxBodyBytes) {
+                    if (m_bodiesOpen[*app] == 0) m_bodiesOpen.erase(*app);
+                    *handled = true;
+                    sendError(s, 429, "Too Many Requests", "too many requests are still sending their body - finish those first", "rate_limit_error");
+                    return;
+                }
+                m_bodiesOpen[*app]++;
+                m_bodyBytes += cl;
+                body->app = *app; body->bytes = cl; body->held = true;
+            }
             *admitted = true;
             for (auto it = m_waiting.begin(); it != m_waiting.end(); ++it) if (it->sock == s) { m_waiting.erase(it); break; }
             m_admitted.erase(std::remove_if(m_admitted.begin(), m_admitted.end(), [](const Admitted& a) { return !a.sock; }), m_admitted.end());
@@ -197,6 +222,7 @@ void LocalServer::accept() {
             if (buf->size() > hdrEnd + 4 + kMaxRequest) { *handled = true; sendError(s, 413, "Payload Too Large", "request too large", "invalid_request_error"); return; }
             if (buf->size() < hdrEnd + 4 + *contentLength) return;   // wait for the body
             *handled = true;
+            releaseBody(*body);
             // the token is checked again once the body is in: one revoked or rotated while the body was
             // on its way no longer counts (dropApp closes such connections too; this is the belt)
             if (m_core->serverTokenApp(*bearer) != *app) { sendError(s, 401, "Unauthorized", "the token was revoked or replaced", "invalid_api_key"); return; }

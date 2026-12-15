@@ -6,6 +6,7 @@
 // A request counts for the app whose token it carries (an app's own token from localEndpoint(), or the
 // user's shared token: "local endpoint").
 #include <deque>
+#include <map>
 #include <memory>
 #include <string>
 #include <QPointer>
@@ -25,7 +26,9 @@ public:
     // close every connection that authenticated as this app (its token was revoked or rotated)
     void dropApp(const std::string& app);
 private:
+    struct BodySlot { std::string app; size_t bytes = 0; bool held = false; };
     void accept();
+    void releaseBody(BodySlot& b);
     AiGatewayCoreImpl* m_core;
     QTcpServer* m_srv;
     int m_port = 0;
@@ -34,5 +37,16 @@ private:
     std::deque<Waiting> m_waiting;   // connections whose headers haven't passed the checks yet, oldest first (and when they came)
     struct Admitted { QPointer<QTcpSocket> sock; std::string app; };
     std::deque<Admitted> m_admitted;   // connections that passed the checks, and the app their token belongs to
+    // connections that passed the checks but whose body hasn't all arrived: at most kMaxBodiesPerApp per
+    // app (or the shared token) and kMaxBodyBytes promised (Content-Length) across all of them, so a
+    // token holder that trickles bodies can't hold the slots or the memory (0.2.12 review #6)
+    std::map<std::string, int> m_bodiesOpen;
+#ifdef AIGW_TESTING
+public:
+    int bodiesOpen(const std::string& app) const { auto it = m_bodiesOpen.find(app); return it == m_bodiesOpen.end() ? 0 : it->second; }
+    size_t bodyBytes() const { return m_bodyBytes; }
+private:
+#endif
+    size_t m_bodyBytes = 0;
 };
 }  // namespace aigw

@@ -30,10 +30,12 @@ public:
     QJsonObject fx;
     QStringList responses;
     QMap<QString, QString> lastArgs;
+    QMap<QString, QStringList> allArgs;
     Q_INVOKABLE QString callModule(const QString& mod, const QString& method, const QVariantList& args) {
         fprintf(stderr, "CALL %s.%s(%d)\n", mod.toUtf8().constData(), method.toUtf8().constData(), (int)args.size());
         if (mod != "ai_gateway_core") return "";
         if (!args.isEmpty()) lastArgs[method] = args.last().toString();
+        { QStringList a; for (const auto& v : args) a << v.toString(); allArgs[method] = a; }
         if (method == "presets") return QString::fromUtf8(aigw::kPresets);
         if (fx.contains(method)) return QString::fromUtf8(QJsonDocument::fromVariant(fx[method].toVariant()).toJson(QJsonDocument::Compact));
         return "{\"ok\":true}";
@@ -218,13 +220,33 @@ int main(int argc, char** argv) {
     // an app asks for the local endpoint: the prompt over the page, and the list in Settings
     root->setProperty("page", "chat"); settle(4500);
     view.grabWindow().save(out + "/endpoint-ask.png");
+    {   // the banner shows the OLDEST request, Allow is labelled with the app and armed ~1 s after it showed
+        const QVariant sv = root->property("epShown");
+        const QVariantMap shown = (sv.canConvert<QJSValue>() ? sv.value<QJSValue>().toVariant() : sv).toMap();
+        auto* allow = root->findChild<QQuickItem*>("epAllow");
+        const bool ok = shown.value("app").toString() == "agent_runner_core" && allow && allow->property("text").toString() == "Allow agent_runner_core"
+                        && allow->property("enabled").toBool();
+        fprintf(stderr, "endpoint banner oldest + labelled + armed: %s\n", ok ? "yes" : "NO");
+        if (!ok) g_errors++;
+        // a new banner content disarms Allow for ~1 s
+        QMetaObject::invokeMethod(root, "showEndpointRequest", Q_ARG(QVariant, QVariant::fromValue(QVariantMap{{"app", "later_app"}, {"requestedAt", 1797365000000.0}, {"asking", true}})));
+        settle(100);
+        const bool disarmed = allow && !allow->property("enabled").toBool() && allow->property("text").toString() == "Allow later_app";
+        settle(1200);
+        const bool rearmed = allow && allow->property("enabled").toBool();
+        fprintf(stderr, "endpoint Allow waits after a change: %s\n", disarmed && rearmed ? "yes" : "NO");
+        if (!(disarmed && rearmed)) g_errors++;
+        QMetaObject::invokeMethod(root, "loadEndpointApps"); settle(300);   // (later_app still asks: the banner keeps it)
+    }
     root->setProperty("page", "settings"); settle(250);
     if (auto* fl = root->findChild<QQuickItem*>("settingsFlick")) fl->setProperty("contentY", qMax(0.0, fl->property("contentHeight").toDouble() - fl->height()));
     settle(250);
     view.grabWindow().save(out + "/endpoint-apps.png");
-    QMetaObject::invokeMethod(root, "decideEndpoint", Q_ARG(QVariant, "agent_runner_core"), Q_ARG(QVariant, "allow"));
+    QMetaObject::invokeMethod(root, "decideEndpoint", Q_ARG(QVariant, "agent_runner_core"), Q_ARG(QVariant, "allow"), Q_ARG(QVariant, 1797360000000.0));
     settle(200);
-    const bool allowed = logos.lastArgs.value("decideEndpointApp") == "allow";
+    // the answer names the request that was shown (requestedAt)
+    const bool allowed = logos.allArgs.value("decideEndpointApp") == QStringList{"agent_runner_core", "allow", "1797360000000"};
+    if (!allowed) fprintf(stderr, "decideEndpointApp args: %s\n", logos.allArgs.value("decideEndpointApp").join("|").toUtf8().constData());
     fprintf(stderr, "endpoint app allowed: %s\n", allowed ? "yes" : "NO");
     if (!allowed) g_errors++;
     fprintf(stderr, "QML errors: %d, intent answered: %s\n", g_errors, responded ? "yes" : "no");

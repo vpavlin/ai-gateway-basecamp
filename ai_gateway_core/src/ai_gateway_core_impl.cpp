@@ -46,7 +46,7 @@
 using json = nlohmann::json;
 
 namespace {
-const char* kVersion = "0.2.12";
+const char* kVersion = "0.2.13";
 
 long long nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -93,6 +93,9 @@ int tierRank(const std::string& t) {
 }
 std::string jstr(const json& o, const char* k, const std::string& def = "") {
     return o.is_object() && o.contains(k) && o[k].is_string() ? o[k].get<std::string>() : def;
+}
+long long jll(const json& o, const char* k) {
+    return o.is_object() && o.contains(k) && o[k].is_number_integer() ? o[k].get<long long>() : 0LL;
 }
 // a dotted path into a JSON object ("model_spec.privacy")
 json dig(const json& o, const std::string& path) {
@@ -234,16 +237,34 @@ std::string anonymousError() {
 bool anonymousName(const std::string& n) { return n == "<host>" || n == "<unknown>"; }
 // The local endpoint for apps (ADR 0005): what the user's shared token counts as, and the bounds
 const char* const kSharedTokenApp = "local endpoint";
-constexpr size_t kMaxEndpointApps = 100;      // apps remembered (asked, allowed or denied)
-constexpr size_t kMaxEndpointPending = 20;    // waiting for the user's answer at once
+constexpr size_t kMaxEndpointRemembered = 100; // apps the user answered (allowed or denied), and re-asked ones
+constexpr size_t kMaxEndpointPending = 20;    // asking the user at once (counted apart: answers never fill it)
 constexpr size_t kMinAppTokenChars = 32;
 constexpr size_t kMaxReasonChars = 200;
-// a module name that may hold an endpoint token: plain module-name characters, none of the gateway's own
+constexpr long long kEndpointExpiryMs = 90LL * 24 * 3600 * 1000;   // an allowed app unused this long asks again
+constexpr long long kLastUsedSaveMs = 3600LL * 1000;               // lastUsedAt is saved at most hourly per app
+constexpr size_t kMaxRefusedTracked = 1000;
+#ifdef AIGW_TESTING
+constexpr int kInstalledCheckDelayMs = 100;
+#else
+constexpr int kInstalledCheckDelayMs = 5000;   // after package_manager was set up by the host
+#endif
+// lowercased, without - _ . and spaces: "AI_Gateway.core" and "ai-gateway" read as the gateway itself
+bool looksLikeGateway(const std::string& n) {
+    std::string k;
+    for (unsigned char ch : n) if (ch != '-' && ch != '_' && ch != '.' && ch != ' ') k += (char)std::tolower(ch);
+    return k.rfind("aigateway", 0) == 0;
+}
+// a module name that may hold an endpoint token: plain module-name characters, nothing that reads as the
+// gateway's own (the user would be allowing "AI Gateway" itself)
 bool endpointAppNameOk(const std::string& n) {
-    if (n.empty() || n.size() > 64 || n == "ai_gateway" || n == "ai_gateway_backend" || n == "ai_gateway_core") return false;
+    if (n.empty() || n.size() > 64 || looksLikeGateway(n)) return false;
     for (unsigned char ch : n) if (!(std::isalnum(ch) || ch == '_' || ch == '-' || ch == '.')) return false;
     return true;
 }
+// a pending entry the app asked for (requestedAt set); one put back to pending by the gateway (the app
+// wasn't installed at a start) waits for the app to ask again before the user is asked
+bool askingNow(const nlohmann::json& e) { return jstr(e, "state") == "pending" && jll(e, "requestedAt") > 0; }
 // Constant-time equality: every byte of the expected token is looked at, whatever the other one is
 bool sameToken(const std::string& want, const std::string& got) {
     if (want.empty()) return false;
@@ -517,22 +538,30 @@ void AiGatewayCoreImpl::load() {
     if (!sv.contains("enabled") || !sv["enabled"].is_boolean()) sv["enabled"] = false;
     if (!sv.contains("port") || !sv["port"].is_number_integer() || sv["port"].get<long long>() < 1024 || sv["port"].get<long long>() > 65535) sv["port"] = 11500;
     if (!sv.contains("token") || !sv["token"].is_string() || sv["token"].get<std::string>().size() < 16) sv["token"] = "aigw-" + randomHex(20);
-    {   // apps that asked for the local endpoint: {app: {state, token (approved only), reason, requestedAt, decidedAt}}
+    {   // apps that asked for the local endpoint: {app: {state, token (approved only), reason, requestedAt, decidedAt, lastUsedAt}}
+        // at most kMaxEndpointPending asking and kMaxEndpointRemembered others, counted apart; an approval
+        // unused for 90 days is dropped (the app asks again)
         const json in = sv.contains("apps") && sv["apps"].is_object() ? sv["apps"] : json::object();
         json clean = json::object();
-        for (auto it = in.begin(); it != in.end() && clean.size() < kMaxEndpointApps; ++it) {
+        size_t asking = 0, others = 0;
+        const long long now = nowMs();
+        for (auto it = in.begin(); it != in.end(); ++it) {
             const json& v = it.value();
             if (!endpointAppNameOk(it.key()) || !v.is_object()) continue;
             const std::string st = jstr(v, "state");
             if (st != "pending" && st != "approved" && st != "denied") continue;
             json e = {{"state", st}, {"reason", cleanReason(jstr(v, "reason"))},
-                      {"requestedAt", v.contains("requestedAt") && v["requestedAt"].is_number_integer() ? v["requestedAt"].get<long long>() : 0LL},
-                      {"decidedAt", v.contains("decidedAt") && v["decidedAt"].is_number_integer() ? v["decidedAt"].get<long long>() : 0LL}};
+                      {"requestedAt", std::max(0LL, jll(v, "requestedAt"))}, {"decidedAt", std::max(0LL, jll(v, "decidedAt"))}};
+            if (jll(v, "lastUsedAt") > 0) e["lastUsedAt"] = jll(v, "lastUsedAt");
+            if (st == "pending" && jstr(v, "reask") == "not_installed") e["reask"] = "not_installed";
             if (st == "approved") {
+                if (now - std::max(jll(e, "lastUsedAt"), jll(e, "decidedAt")) > kEndpointExpiryMs) continue;
                 const std::string t = jstr(v, "token");
                 if (t.size() < kMinAppTokenChars || t.size() > 128 || !keyOk(t)) e["token"] = "aigw-app-" + randomHex(24);
                 else e["token"] = t;
             }
+            if (askingNow(e)) { if (asking >= kMaxEndpointPending) continue; asking++; }
+            else { if (others >= kMaxEndpointRemembered) continue; others++; }
             clean[it.key()] = e;
         }
         sv["apps"] = clean;
@@ -558,6 +587,8 @@ void AiGatewayCoreImpl::onContextReady() {
     post([this] { applyServer(); refreshAll(); });
     // connector modules: after a moment (the host refuses calls from inside this hook), then every 30 s
     QTimer::singleShot(1500, m_anchor, [this] { probeModules(); });
+    // which modules are installed: an allowed app that isn't any more is asked about again (ADR 0005)
+    QTimer::singleShot(kInstalledCheckDelayMs, m_anchor, [this] { checkInstalledApps(true); });
     auto* t = new QTimer(m_anchor);
     QObject::connect(t, &QTimer::timeout, m_anchor, [this] { probeModules(false); });
     t->start(kModuleWaitProbeMs);   // fast while a connector waits for something; probeModules() slows ready ones down
@@ -1703,7 +1734,8 @@ std::string AiGatewayCoreImpl::usage() {
 std::string AiGatewayCoreImpl::serverTokenApp(const std::string& bearer) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     if (bearer.empty() || bearer.size() > 256) return "";
-    const json& sv = m_settings["server"];
+    expireEndpointApps();
+    json& sv = m_settings["server"];
     std::string found;
     if (sameToken(jstr(sv, "token"), bearer)) found = kSharedTokenApp;
     if (sv.contains("apps") && sv["apps"].is_object())
@@ -1711,8 +1743,93 @@ std::string AiGatewayCoreImpl::serverTokenApp(const std::string& bearer) {
             const bool match = it.value().is_object() && jstr(it.value(), "state") == "approved" && sameToken(jstr(it.value(), "token"), bearer);
             if (match && found.empty()) found = it.key();
         }
-    if (!found.empty() && found != kSharedTokenApp) m_endpointLastUsed[found] = nowMs();
+    if (!found.empty() && found != kSharedTokenApp) {
+        const long long now = nowMs();
+        m_endpointLastUsed[found] = now;
+        // saved (at most hourly): what the 90-day expiry counts from, also across restarts
+        json& e = sv["apps"][found];
+        if (now - jll(e, "lastUsedAt") > kLastUsedSaveMs) { e["lastUsedAt"] = now; saveSettings(); }
+    }
     return found;
+}
+// m_mtx held. Approvals not used for 90 days (since the last request, or since the user allowed the app)
+// are dropped: the token stops working, its connections close, and the app asks again (ADR 0005).
+void AiGatewayCoreImpl::expireEndpointApps() {
+    json& sv = m_settings["server"];
+    if (!sv.contains("apps") || !sv["apps"].is_object()) return;
+    const long long now = nowMs();
+    std::vector<std::string> gone;
+    for (auto it = sv["apps"].begin(); it != sv["apps"].end(); ++it) {
+        const json& e = it.value();
+        if (jstr(e, "state") != "approved") continue;
+        const auto lu = m_endpointLastUsed.find(it.key());
+        const long long last = std::max({jll(e, "lastUsedAt"), jll(e, "decidedAt"), lu == m_endpointLastUsed.end() ? 0LL : lu->second});
+        if (now - last > kEndpointExpiryMs) gone.push_back(it.key());
+    }
+    if (gone.empty()) return;
+    for (const auto& app : gone) { sv["apps"].erase(app); m_endpointLastUsed.erase(app); dropEndpointApp(app); }
+    saveSettings();
+}
+// Which modules are installed, from Basecamp's package_manager, asked once a start (and again, at most
+// every 30 s, when a new app asks): the package's display name is shown next to the module name, and,
+// at a start, an allowed app that isn't installed any more goes back to pending with its token gone, so a
+// package that later takes its name is asked about afresh. When package_manager doesn't answer (logosctl,
+// an older host) or its list doesn't hold this gateway itself, nothing changes: the 90-day expiry remains.
+void AiGatewayCoreImpl::checkInstalledApps(bool atStart) {
+    logos::LpClient* c = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> lk(m_mtx);
+        const long long now = nowMs();
+        if (m_installedChecking || (!atStart && now - m_installedCheckAt < 30000)) return;
+        m_installedChecking = true;
+        m_installedCheckAt = now;
+        auto& slot = m_clients["package_manager"];
+        if (!slot) slot = std::make_unique<logos::LpClient>("package_manager", moduleName().empty() ? std::string("ai_gateway_core") : moduleName());
+        c = slot.get();
+    }
+    if (!m_anchor) ensureNet();
+    QPointer<QObject> alive(m_anchor);
+    auto done = [this, alive, atStart](json v) {
+        if (!alive) return;
+        std::lock_guard<std::recursive_mutex> lk(m_mtx);
+        m_installedChecking = false;
+        if (v.is_string() && v.get<std::string>().size() < (8u << 20)) { try { v = json::parse(v.get<std::string>()); } catch (...) { v = json(); } }
+        if (!v.is_array() || v.size() > 10000) { fprintf(stderr, "[aigw] package_manager gave no list of installed modules: approvals expire after 90 days unused\n"); return; }
+        std::set<std::string> installed;
+        std::map<std::string, std::string> names;
+        for (const auto& row : v) {
+            if (!row.is_object()) continue;
+            const std::string n = jstr(row, "name"), mn = jstr(row, "moduleName");
+            if (!n.empty()) installed.insert(n);
+            if (!mn.empty()) installed.insert(mn);
+            // a display name that reads as the gateway itself is not shown (anyone may pick any display name)
+            const std::string dn = capText(jstr(row, "displayName"), 64);
+            if (!dn.empty() && !looksLikeGateway(dn) && cleanReason(dn) == dn) { if (!n.empty()) names[n] = dn; if (!mn.empty()) names[mn] = dn; }
+        }
+        const std::string me = moduleName().empty() ? std::string("ai_gateway_core") : moduleName();
+        if (!installed.count(me)) { fprintf(stderr, "[aigw] package_manager's list doesn't hold %s: not used\n", me.c_str()); return; }
+        m_appDisplayNames = names;
+        if (!atStart) return;
+        json& sv = m_settings["server"];
+        if (!sv.contains("apps") || !sv["apps"].is_object()) return;
+        std::vector<std::string> gone;
+        for (auto it = sv["apps"].begin(); it != sv["apps"].end(); ++it)
+            if (jstr(it.value(), "state") == "approved" && !installed.count(it.key())) gone.push_back(it.key());
+        for (const auto& app : gone) {
+            json& e = sv["apps"][app];
+            e["state"] = "pending";
+            e.erase("token");
+            e["requestedAt"] = 0;   // asked about again once the app asks again
+            e["decidedAt"] = 0;
+            e["reask"] = "not_installed";
+            e.erase("lastUsedAt");
+            m_endpointLastUsed.erase(app);
+            dropEndpointApp(app);
+        }
+        if (!gone.empty()) saveSettings();
+    };
+    try { c->invokeAsync("getInstalledPackages", json::array(), done, kModuleCallMs); }
+    catch (...) { std::lock_guard<std::recursive_mutex> lk(m_mtx); m_installedChecking = false; }
 }
 // Close what a token opened, once the token stopped working. m_server is created and deleted only on
 // the module thread, where this runs, so it stays valid without the lock; the sockets' disconnected
@@ -1771,22 +1888,32 @@ std::string AiGatewayCoreImpl::localEndpoint(std::string reason) {
     if (!endpointAppNameOk(app)) return json({{"ok", false}, {"code", "not_an_app"}, {"error", "this module name can't have the local endpoint"}}).dump();
     const std::string why = cleanReason(reason);
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    expireEndpointApps();
     json& sv = m_settings["server"];
     if (!sv.contains("apps") || !sv["apps"].is_object()) sv["apps"] = json::object();
     json& apps = sv["apps"];
-    if (!apps.contains(app)) {
-        size_t pending = 0;
-        for (const auto& v : apps) if (jstr(v, "state") == "pending") pending++;
-        if (pending >= kMaxEndpointPending || apps.size() >= kMaxEndpointApps)
-            return json({{"ok", false}, {"code", "busy"}, {"error", "too many apps are waiting for the user's answer - try again later"}}).dump();
-        apps[app] = {{"state", "pending"}, {"reason", why}, {"requestedAt", nowMs()}, {"decidedAt", 0}};
+    const bool reasked = apps.contains(app) && jstr(apps[app], "state") == "pending" && !askingNow(apps[app]);
+    if (!apps.contains(app) || reasked) {
+        // at most kMaxEndpointPending apps ask at once; answered apps are counted apart and never fill this
+        size_t asking = 0;
+        for (const auto& v : apps) if (askingNow(v)) asking++;
+        if (asking >= kMaxEndpointPending) {
+            m_endpointRefusedCount++;
+            if (m_endpointRefused.size() < kMaxRefusedTracked) m_endpointRefused.insert(app);
+            return json({{"ok", false}, {"code", "too_many_requests"},
+                         {"error", std::to_string(kMaxEndpointPending) + " apps are already waiting for the user's answer in AI Gateway - call again later"}}).dump();
+        }
+        if (reasked) { apps[app]["requestedAt"] = nowMs(); apps[app]["reason"] = why; }
+        else apps[app] = {{"state", "pending"}, {"reason", why}, {"requestedAt", nowMs()}, {"decidedAt", 0}};
+        m_endpointRefused.erase(app);
         saveSettings();
+        post([this] { checkInstalledApps(false); });   // its package's display name, for the user
     }
     json& e = apps[app];
     const std::string state = jstr(e, "state");
     if (state == "pending") {
-        // the user hasn't answered yet: the latest reason is the one shown
-        if (jstr(e, "reason") != why) e["reason"] = why;   // saved with the next change (no disk write per call)
+        // the user hasn't answered yet: the reason shown is the first one; a later call doesn't replace it
+        // (what the user is reading can't change under them)
         return json({{"ok", false}, {"code", "needs_approval"}, {"error", "the user is asked in AI Gateway to allow " + app + " to use the local endpoint - call again later"}}).dump();
     }
     if (state != "approved") return json({{"ok", false}, {"code", "denied"}, {"error", "the user didn't allow " + app + " to use the local endpoint"}}).dump();
@@ -1798,34 +1925,61 @@ std::string AiGatewayCoreImpl::localEndpoint(std::string reason) {
     const int port = sv.value("port", 11500);
     return json({{"ok", true}, {"url", "http://127.0.0.1:" + std::to_string(port) + "/v1"}, {"token", jstr(e, "token")}, {"app", app}}).dump();
 }
+// For the view: the apps sorted by name (a stable list: an entry never moves when another changes state),
+// and "next", the request the banner shows: the OLDEST one still asking (a newer request can't take its
+// place). "refused" counts the apps that couldn't ask this run because kMaxEndpointPending were waiting.
 std::string AiGatewayCoreImpl::endpointApps() {
     if (!viewCaller()) return denied();
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    expireEndpointApps();
     const json& sv = m_settings["server"];
     json out = json::array();
+    json next = nullptr;
     if (sv.contains("apps") && sv["apps"].is_object())
-        for (auto it = sv["apps"].begin(); it != sv["apps"].end(); ++it) {
+        for (auto it = sv["apps"].begin(); it != sv["apps"].end(); ++it) {   // nlohmann objects iterate in key order
+            const json& v = it.value();
             const auto lu = m_endpointLastUsed.find(it.key());
-            out.push_back({{"app", it.key()}, {"state", jstr(it.value(), "state")}, {"reason", jstr(it.value(), "reason")},
-                           {"requestedAt", it.value().value("requestedAt", 0LL)}, {"decidedAt", it.value().value("decidedAt", 0LL)},
-                           {"lastUsedAt", lu == m_endpointLastUsed.end() ? json(nullptr) : json(lu->second)}});
+            const long long last = lu != m_endpointLastUsed.end() ? lu->second : jll(v, "lastUsedAt");
+            json row = {{"app", it.key()}, {"state", jstr(v, "state")}, {"reason", jstr(v, "reason")},
+                        {"requestedAt", jll(v, "requestedAt")}, {"decidedAt", jll(v, "decidedAt")},
+                        {"lastUsedAt", last > 0 ? json(last) : json(nullptr)}, {"asking", askingNow(v)}};
+            const auto dn = m_appDisplayNames.find(it.key());
+            if (dn != m_appDisplayNames.end() && dn->second != it.key()) row["displayName"] = dn->second;
+            if (!jstr(v, "reask").empty()) row["reask"] = jstr(v, "reask");
+            if (askingNow(v) && (next.is_null() || row["requestedAt"].get<long long>() < next["requestedAt"].get<long long>())) next = row;
+            out.push_back(row);
         }
-    // waiting for the user first, then the newest request
-    std::stable_sort(out.begin(), out.end(), [](const json& a, const json& b) {
-        const bool pa = a["state"] == "pending", pb = b["state"] == "pending";
-        if (pa != pb) return pa;
-        return a["requestedAt"].get<long long>() > b["requestedAt"].get<long long>();
-    });
-    return json({{"ok", true}, {"apps", out}}).dump();
+    size_t asking = 0;
+    for (const auto& r : out) if (r["asking"].get<bool>()) asking++;
+    return json({{"ok", true}, {"apps", out}, {"next", next}, {"asking", asking}, {"maxAsking", kMaxEndpointPending},
+                 {"refused", m_endpointRefused.size()}, {"refusedCalls", m_endpointRefusedCount}}).dump();
 }
-std::string AiGatewayCoreImpl::decideEndpointApp(std::string app, std::string decision) {
+// The user's answer. requestedAt is the request the user saw (endpointApps' requestedAt, as a string):
+// when the entry changed since (revoked and asked again), nothing is decided and the code is "changed".
+std::string AiGatewayCoreImpl::decideEndpointApp(std::string app, std::string decision, std::string requestedAt) {
     if (!viewCaller()) return denied();
-    if (decision != "allow" && decision != "deny") return json({{"ok", false}, {"error", "decision must be allow or deny"}}).dump();
+    if (decision != "allow" && decision != "deny") return json({{"ok", false}, {"code", "bad_decision"}, {"error", "decision must be allow or deny"}}).dump();
+    long long shown = -1;
+    if (!requestedAt.empty() && requestedAt.size() <= 20 && std::all_of(requestedAt.begin(), requestedAt.end(), [](unsigned char c) { return std::isdigit(c); }))
+        try { shown = std::stoll(requestedAt); } catch (...) { shown = -1; }
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    expireEndpointApps();
     json& sv = m_settings["server"];
-    if (!sv.contains("apps") || !sv["apps"].is_object() || !sv["apps"].contains(app)) return json({{"ok", false}, {"error", "no such app"}}).dump();
-    json& e = sv["apps"][app];
+    if (!sv.contains("apps") || !sv["apps"].is_object() || !sv["apps"].contains(app)) return json({{"ok", false}, {"code", "no_such_app"}, {"error", "no such app"}}).dump();
+    json& apps = sv["apps"];
+    if (shown < 0 || jll(apps[app], "requestedAt") != shown)
+        return json({{"ok", false}, {"code", "changed"}, {"error", app + "'s request changed since it was shown - look at it again"}}).dump();
+    const std::string before = jstr(apps[app], "state");
+    if (decision == "allow" && before != "approved") {
+        // allowed apps are capped (the oldest denied entry makes room below, an allowed one never does)
+        size_t allowed = 0;
+        for (auto it = apps.begin(); it != apps.end(); ++it) if (it.key() != app && jstr(it.value(), "state") == "approved") allowed++;
+        if (allowed >= kMaxEndpointRemembered)
+            return json({{"ok", false}, {"code", "too_many_apps"}, {"error", std::to_string(kMaxEndpointRemembered) + " apps are allowed already - revoke one first"}}).dump();
+    }
+    json& e = apps[app];
     e["decidedAt"] = nowMs();
+    e.erase("reask");
     bool started = false;
     if (decision == "allow") {
         if (jstr(e, "state") != "approved" || jstr(e, "token").size() < kMinAppTokenChars) e["token"] = "aigw-app-" + randomHex(24);
@@ -1835,6 +1989,18 @@ std::string AiGatewayCoreImpl::decideEndpointApp(std::string app, std::string de
     } else {
         e["state"] = "denied";
         e.erase("token");
+    }
+    // at most kMaxEndpointRemembered answered entries: the oldest denied ones go (they may ask again)
+    for (;;) {
+        size_t answered = 0; std::string oldest; long long oldestAt = 0;
+        for (auto it = apps.begin(); it != apps.end(); ++it) {
+            if (askingNow(it.value())) continue;
+            answered++;
+            if (jstr(it.value(), "state") == "denied" && it.key() != app && (oldest.empty() || jll(it.value(), "decidedAt") < oldestAt)) { oldest = it.key(); oldestAt = jll(it.value(), "decidedAt"); }
+        }
+        if (answered <= kMaxEndpointRemembered) break;
+        if (oldest.empty()) { if (decision == "deny") apps.erase(app); break; }   // only allowed apps besides it: it isn't kept
+        apps.erase(oldest);
     }
     saveSettings();
     if (started) post([this] { applyServer(); });
@@ -2226,6 +2392,9 @@ struct AigwTest {
     static size_t historyKeep(const nlohmann::json& h, size_t budget, size_t maxMsgs);
     static size_t running(AiGatewayCoreImpl& c, const std::string& app);
     static std::string lastJobState(AiGatewayCoreImpl& c, const std::string& app);
+    static void ageEndpointApp(AiGatewayCoreImpl& c, const std::string& app, long long agoMs);
+    static int serverBodies(AiGatewayCoreImpl& c, const std::string& app);
+    static size_t serverBodyBytes(AiGatewayCoreImpl& c);
 };
 size_t AigwTest::finished(AiGatewayCoreImpl& c, const std::string& app) {
     std::lock_guard<std::recursive_mutex> lk(c.m_mtx);
@@ -2266,4 +2435,14 @@ std::string AigwTest::addFinished(AiGatewayCoreImpl& c, const std::string& app, 
 bool AigwTest::serverRunning(AiGatewayCoreImpl& c) { std::lock_guard<std::recursive_mutex> lk(c.m_mtx); return c.m_server != nullptr; }
 size_t AigwTest::historyStart(const nlohmann::json& h, size_t budget, size_t maxMsgs) { return ::historyStart(h, budget, maxMsgs, true); }
 size_t AigwTest::historyKeep(const nlohmann::json& h, size_t budget, size_t maxMsgs) { return ::historyStart(h, budget, maxMsgs, false); }
+// an app last used (and allowed) agoMs ago, saved as such
+void AigwTest::ageEndpointApp(AiGatewayCoreImpl& c, const std::string& app, long long agoMs) {
+    std::lock_guard<std::recursive_mutex> lk(c.m_mtx);
+    json& e = c.m_settings["server"]["apps"][app];
+    e["decidedAt"] = nowMs() - agoMs; e["lastUsedAt"] = nowMs() - agoMs;
+    c.m_endpointLastUsed.erase(app);
+    c.saveSettings();
+}
+int AigwTest::serverBodies(AiGatewayCoreImpl& c, const std::string& app) { std::lock_guard<std::recursive_mutex> lk(c.m_mtx); return c.m_server ? c.m_server->bodiesOpen(app) : -1; }
+size_t AigwTest::serverBodyBytes(AiGatewayCoreImpl& c) { std::lock_guard<std::recursive_mutex> lk(c.m_mtx); return c.m_server ? c.m_server->bodyBytes() : 0; }
 #endif

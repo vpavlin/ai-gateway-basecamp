@@ -9,7 +9,7 @@ labelled.
 - **`ai_gateway`** (view): chat, connector onboarding, settings, and the **`ai.ask` / `ai.chat`
   intents** other apps call.
 
-Status: **core 0.2.12, view 0.4.7**. Remote providers are hidden until the user acknowledges a warning (ADR 0003 covers the security review). Source: https://github.com/vpavlin/ai-gateway-basecamp. Issues: https://github.com/vpavlin/ai-gateway-basecamp/issues
+Status: **core 0.2.13, view 0.4.8**. Remote providers are hidden until the user acknowledges a warning (ADR 0003 covers the security review). Source: https://github.com/vpavlin/ai-gateway-basecamp. Issues: https://github.com/vpavlin/ai-gateway-basecamp/issues
 Design: `docs/adr/0001-architecture.md`;
 research: `docs/research-providers.md`, `docs/research-private-relay.md`; open questions:
 `QUESTIONS.md`.
@@ -149,18 +149,21 @@ calls included (`delta.tool_calls`), with the provider's own `finish_reason`. Bo
 `Content-Length` (chunked bodies get 411).
 
 **An app that runs its own agent loop (an OpenAI client): ask for the local endpoint (ADR 0005).** Your app
-gets a token of its own, so its requests count as your app (usage, limits, the user's instructions for it),
-and the user can take it away. Call it from your core or backend module:
+gets a token of its own, so the user decides which apps may use the endpoint, its requests count as your
+app (usage, limits, the user's instructions for it), and the user can take it away. That is consent and
+attribution, not isolation: Basecamp doesn't sandbox modules, so an app could read another app's token (or
+the gateway's settings). Users should only install apps they trust. Call it from your core or backend module:
 
 ```
 localEndpoint(reason: string) -> JSON string
   {"ok":true, "url":"http://127.0.0.1:11500/v1", "token":"aigw-app-…", "app":"your_module"}
   {"ok":false, "code":"needs_approval" | "denied" | "endpoint_off" | "starting" | "endpoint_error"
-                     | "anonymous" | "not_an_app" | "busy", "error":"…"}
+                     | "too_many_requests" | "anonymous" | "not_an_app", "error":"…"}
 ```
 
 1. Call `localEndpoint("Run your coding agents on your own models")`. The reason is shown to the user as
-   plain text (200 characters at most).
+   plain text (200 characters at most). The first reason is kept until the user answers: calling again
+   with another reason doesn't change what the user reads.
 2. `needs_approval`: AI Gateway shows "<app> wants to use AI through the local endpoint: <reason>" with
    Allow / Deny. Call again every few seconds (or when your user comes back) until it changes.
 3. `ok:true`: give `url` and `token` to your OpenAI client (`Authorization: Bearer <token>`). Call
@@ -172,12 +175,26 @@ Error codes:
 - `endpoint_off`: the user turned the endpoint off. Tell them: AI Gateway -> Settings -> Local endpoint.
   (Allowing an app turns the endpoint on if it was off; turning it off later is respected.)
 - `starting` (call again in a moment), `endpoint_error` (it can't listen; `error` says why).
-- `anonymous` (call from a core or backend module, not from QML), `not_an_app` (a reserved name),
-  `busy` (too many apps are waiting for the user's answer).
+- `too_many_requests`: 20 apps are already waiting for the user's answer; call again later. AI Gateway
+  tells the user how many requests it couldn't show.
+- `anonymous` (call from a core or backend module, not from QML), `not_an_app` (a reserved name: one
+  that, lowercased and without `-`, `_`, `.` and spaces, starts with `aigateway`).
+- An approval the app hasn't used for 90 days lapses: `needs_approval` again, the old token gets 401. So
+  does one for an app that wasn't installed when AI Gateway started (it asks Basecamp's package manager;
+  where that doesn't answer, only the 90-day rule applies).
 
 `rotateAppToken("")` gives your app a new token (the old one stops at once). In Settings, under "Apps using
-the endpoint", the user sees every app that asked, when it last used the endpoint, and can Allow, Deny,
-Revoke or rotate its token. Revoking or rotating closes the app's open connections at once.
+the endpoint", the user sees every app that asked (sorted by name, with its package's display name when
+Basecamp knows it), when it last used the endpoint, and can Allow, Deny, Revoke or rotate its token.
+Revoking or rotating closes the app's open connections at once. The prompt shows the oldest request first
+and doesn't change while it is shown; its Allow button names the app and waits a second after it appears.
+
+The view answers with `decideEndpointApp(app, "allow"|"deny", requestedAt)`, where `requestedAt` is the
+request's `requestedAt` from `endpointApps()` as a decimal string; the core answers `code: "changed"` and
+decides nothing when the request is no longer that one.
+
+The endpoint holds at most 8 requests per token whose body is still arriving (more get 429), and at most
+64 MB of announced bodies in total.
 
 Requests: everything OpenCode and pi send by default works (`stream_options`, `store`, `user`,
 `prompt_cache_key`/`_retention` are dropped; `max_completion_tokens`, `tool_choice`,

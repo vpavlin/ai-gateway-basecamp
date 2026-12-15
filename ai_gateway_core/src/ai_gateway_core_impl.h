@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 #include <nlohmann/json.hpp>
@@ -59,12 +60,12 @@ public:
     std::string serverInfo();
     // A new random token for the local endpoint: {ok, token}. Connections open with the old token are closed
     std::string rotateServerToken();
-    // An app asks to use AI through the local OpenAI endpoint (for an agent loop that speaks the OpenAI API). The app is the calling module; reason is shown to the user (plain text, 200 characters at most). Returns {ok:true, url, token, app} once the user allowed the app (the token is the app's own: requests with it count as the app, like its own chat() calls), else {ok:false, code, error}: needs_approval (the user is asked in AI Gateway; call again later), denied, endpoint_off (the user can turn it on in AI Gateway -> Settings), starting, endpoint_error, anonymous, not_an_app, busy
+    // An app asks to use AI through the local OpenAI endpoint (for an agent loop that speaks the OpenAI API). The app is the calling module; reason is shown to the user (plain text, 200 characters at most; the first reason is kept while the user hasn't answered). Returns {ok:true, url, token, app} once the user allowed the app (the token is the app's own: requests with it count as the app, like its own chat() calls), else {ok:false, code, error}: needs_approval (the user is asked in AI Gateway; call again later), denied, too_many_requests (20 apps are already waiting for the user; call again later), endpoint_off (the user can turn it on in AI Gateway -> Settings), starting, endpoint_error, anonymous, not_an_app (also a name that reads as AI Gateway itself). An approval unused for 90 days lapses (needs_approval again)
     std::string localEndpoint(std::string reason);
-    // Apps that asked for the local endpoint, without their tokens: {ok, apps: [{app, state: pending|approved|denied, reason, requestedAt, decidedAt, lastUsedAt}]}. Only the AI Gateway app may call it
+    // Apps that asked for the local endpoint, without their tokens, sorted by name: {ok, apps: [{app, displayName?, state: pending|approved|denied, asking, reason, requestedAt, decidedAt, lastUsedAt, reask?}], next (the oldest request still asking, or null), asking, maxAsking, refused (apps that couldn't ask this run), refusedCalls}. Only the AI Gateway app may call it
     std::string endpointApps();
-    // The user's answer to an app's request for the local endpoint, decision "allow" or "deny": {ok}. Allowing an app turns the endpoint on if it was off. Only the AI Gateway app may call it
-    std::string decideEndpointApp(std::string app, std::string decision);
+    // The user's answer to an app's request for the local endpoint, decision "allow" or "deny", requestedAt the request's requestedAt as shown (a decimal string): {ok, endpointTurnedOn} or {ok:false, code: changed (the request is not the one shown), no_such_app, bad_decision, too_many_apps}. Allowing an app turns the endpoint on if it was off. Only the AI Gateway app may call it
+    std::string decideEndpointApp(std::string app, std::string decision, std::string requestedAt);
     // Take an app's access away: its token stops working at once and its open connections are closed; it asks again with localEndpoint. {ok}. Only the AI Gateway app may call it
     std::string revokeEndpointApp(std::string app);
     // A new token for an app: an app may rotate only its own (app is ignored) and gets {ok, token}; the AI Gateway app may rotate any app's and gets {ok}. The old token stops working at once
@@ -114,6 +115,10 @@ private:
     std::string serverTokenApp(const std::string& bearer);
     // close every local-endpoint connection that authenticated as this app (on the module thread)
     void dropEndpointApp(const std::string& app);
+    // m_mtx held: drop approvals unused for 90 days (their tokens stop, connections close)
+    void expireEndpointApps();
+    // ask package_manager which modules are installed (display names; at a start, re-ask absent allowed apps)
+    void checkInstalledApps(bool atStart);
     void cancelJob(const std::string& id);
     void setupDataDir();
     void load();
@@ -169,7 +174,12 @@ private:
     QNetworkAccessManager* m_net = nullptr;
     aigw::LocalServer* m_server = nullptr;
     std::string m_serverError;
-    std::map<std::string, long long> m_endpointLastUsed;   // app -> last request on the local endpoint (not saved)
+    std::map<std::string, long long> m_endpointLastUsed;   // app -> last request on the local endpoint (saved hourly as lastUsedAt)
+    std::set<std::string> m_endpointRefused;   // apps refused this run because too many were asking (bounded)
+    long long m_endpointRefusedCount = 0;      // localEndpoint calls refused for that, this run
+    std::map<std::string, std::string> m_appDisplayNames;   // module -> its package's display name (package_manager)
+    bool m_installedChecking = false;
+    long long m_installedCheckAt = 0;
     std::string m_dataError;   // why there is no data directory (nothing is read or saved then)
     // connector modules' clients, one per module; members (not statics) so they go with this object (AG-R3-8)
     std::map<std::string, std::unique_ptr<logos::LpClient>> m_clients;

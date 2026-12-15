@@ -198,15 +198,18 @@
     "reason": "Run your coding agents (pi, OpenCode) on your own models",
     "requestedAt": 1797360000000,
     "decidedAt": 0,
-    "lastUsedAt": null
+    "lastUsedAt": null,
+    "asking": true,
+    "displayName": "Agent Runner"
    },
    {
-    "app": "zine_press_core",
-    "state": "approved",
-    "reason": "Suggest layouts for your booklet",
-    "requestedAt": 1797300000000,
-    "decidedAt": 1797300100000,
-    "lastUsedAt": 1797350000000
+    "app": "later_app",
+    "state": "pending",
+    "asking": true,
+    "reason": "A newer request",
+    "requestedAt": 1797365000000,
+    "decidedAt": 0,
+    "lastUsedAt": null
    },
    {
     "app": "noisy_app",
@@ -214,9 +217,33 @@
     "reason": "Ads",
     "requestedAt": 1797200000000,
     "decidedAt": 1797200100000,
-    "lastUsedAt": null
+    "lastUsedAt": null,
+    "asking": false
+   },
+   {
+    "app": "zine_press_core",
+    "state": "approved",
+    "reason": "Suggest layouts for your booklet",
+    "requestedAt": 1797300000000,
+    "decidedAt": 1797300100000,
+    "lastUsedAt": 1797350000000,
+    "asking": false
    }
-  ]
+  ],
+  "next": {
+   "app": "agent_runner_core",
+   "state": "pending",
+   "reason": "Run your coding agents (pi, OpenCode) on your own models",
+   "requestedAt": 1797360000000,
+   "decidedAt": 0,
+   "lastUsedAt": null,
+   "asking": true,
+   "displayName": "Agent Runner"
+  },
+  "asking": 2,
+  "maxAsking": 20,
+  "refused": 3,
+  "refusedCalls": 5
  },
  "chatStore": {
   "ok": true,

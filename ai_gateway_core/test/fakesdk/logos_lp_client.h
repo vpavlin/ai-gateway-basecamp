@@ -14,6 +14,11 @@ public:
     void invokeAsync(const std::string& method, const nlohmann::json& args, std::function<void(nlohmann::json)> cb, int = 0) {
         FakeModules* fm = FakeModules::current();
         if (fm) fm->asked.push_back(m_target);
+        if (m_target == "package_manager") {
+            nlohmann::json list = fm && method == "getInstalledPackages" ? fm->installed : nlohmann::json();
+            QTimer::singleShot(5, [cb, list] { cb(list); });
+            return;
+        }
         FakePrivateAi* t = fm ? fm->find(m_target) : nullptr;
         auto back = [cb](std::string v) { cb(v.empty() ? nlohmann::json() : nlohmann::json(v)); };
         const std::string a = args.is_array() && !args.empty() && args[0].is_string() ? args[0].get<std::string>() : "";

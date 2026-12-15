@@ -57,6 +57,8 @@ struct FakePrivateAi {
 struct FakeModules {
     FakePrivateAi private_ai_core, routstr_core;
     std::vector<std::string> asked;
+    // package_manager's getInstalledPackages: null = package_manager doesn't answer
+    nlohmann::json installed;
     static FakeModules*& current() { static FakeModules* p = nullptr; return p; }
     FakePrivateAi* find(const std::string& n) { return n == "private_ai_core" ? &private_ai_core : n == "routstr_core" ? &routstr_core : nullptr; }
     FakeModules* prev = nullptr;
