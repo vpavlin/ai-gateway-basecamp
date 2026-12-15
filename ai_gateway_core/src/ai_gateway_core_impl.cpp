@@ -180,6 +180,34 @@ const char* const kAutoModules[] = {"private_ai_core"};
 constexpr int kModuleCallMs = 20000;
 // a connector module is third-party code: a field of the wrong type is false, never an exception (PA-9)
 bool jtrue(const nlohmann::json& o, const char* k) { return o.is_object() && o.contains(k) && o[k].is_boolean() && o[k].get<bool>(); }
+// Who is calling, from the runtime (never from an argument): the user's own AI Gateway view (its
+// backend module) or the user at the command line (logosctl) may change the gateway; every other
+// module is an app that may only ask for AI, for itself.
+bool viewCaller() {
+    const auto& c = logos::currentCaller();
+    return c.isModule("ai_gateway_backend") || c.isModule("ai_gateway") || c.isOperator();
+}
+std::string denied() { return nlohmann::json({{"ok", false}, {"error", "not allowed: only the AI Gateway app can do this"}}).dump(); }
+// The app a request counts for. The view may name the app it acts for (an intent it showed the user);
+// anyone else is the module the runtime says it is, whatever it passed.
+std::string appName(const std::string& claimed) {
+    const auto& c = logos::currentCaller();
+    if (viewCaller()) return claimed.empty() ? std::string("ai_gateway") : claimed.substr(0, 64);
+    if (c.isModule()) return c.name.substr(0, 64);
+    if (c.isDerived()) return c.parent.substr(0, 64);
+    if (c.isHost()) return "basecamp";
+    return "unknown";
+}
+// A preset's privacy holds only at the preset's own address; repointed, it's an unknown server
+bool atPresetOrigin(const std::string& presetUrl, const std::string& url) {
+    if (presetUrl.empty()) return false;
+    const std::string o = originOf(url);
+    if (o == originOf(presetUrl)) return true;
+#ifdef AIGW_TESTING
+    if (o == "http://127.0.0.1:18765") return true;   // the test's fake provider stands in for every preset
+#endif
+    return false;
+}
 }  // namespace
 
 struct AiGatewayCoreImpl::Job {
@@ -254,7 +282,7 @@ void AiGatewayCoreImpl::load() {
                   {"enabled", c.contains("enabled") && c["enabled"].is_boolean() ? c["enabled"].get<bool>() : true}};
         if (preset == "custom") {
             std::string t = jstr(c, "privacy", "standard");
-            if (tierRank(t) < 0 || (t == "local" && !isLoopbackUrl(url))) t = "standard";
+            if (tierRank(t) < 0 || ((t == "local" || t == "tee" || t == "tee-e2ee") && !isLoopbackUrl(url))) t = "standard";
             k["privacy"] = t;
         }
         m_connectors.push_back(k);
@@ -333,6 +361,7 @@ json AiGatewayCoreImpl::connectorById(const std::string& id) const {
 }
 bool AiGatewayCoreImpl::isModuleConnector(const std::string& id) const { return m_moduleConnectors.contains(id); }
 std::string AiGatewayCoreImpl::connectors() {
+    if (!viewCaller()) return denied();
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     json out = json::array();
     for (const auto& c : m_connectors) {
@@ -344,6 +373,8 @@ std::string AiGatewayCoreImpl::connectors() {
         const json p = presetFor(jstr(c, "preset"));
         // the connector's usual tier (its models may differ: Venice per model, NEAR's proxied models)
         o["privacy"] = jstr(c, "preset") == "custom" ? jstr(c, "privacy", "standard") : jstr(p, "privacy", "standard");
+        // a preset moved to another server keeps none of its promises (AG-3)
+        if (jstr(c, "preset") != "custom" && o["privacy"] != "local" && !atPresetOrigin(jstr(p, "baseUrl"), jstr(c, "baseUrl"))) { o["privacy"] = "standard"; o["moved"] = true; }
         // "on this device" only for this computer: a local runtime on another host is labelled by its host
         o["remote"] = !isLoopbackUrl(jstr(c, "baseUrl"));
         if (o["remote"].get<bool>() && o["privacy"] == "local") {
@@ -368,6 +399,7 @@ std::string AiGatewayCoreImpl::connectors() {
     return out.dump();
 }
 std::string AiGatewayCoreImpl::saveConnector(std::string connectorJson) {
+    if (!viewCaller()) return denied();
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     json in;
     try { in = json::parse(connectorJson); } catch (...) { return json({{"ok", false}, {"error", "not JSON"}}).dump(); }
@@ -412,9 +444,9 @@ std::string AiGatewayCoreImpl::saveConnector(std::string connectorJson) {
     if (in.contains("name") && in["name"].is_string() && !in["name"].get<std::string>().empty()) (*cur)["name"] = in["name"].get<std::string>().substr(0, 120);
     const bool newKey = in.contains("apiKey") && in["apiKey"].is_string() && !in["apiKey"].get<std::string>().empty();
     bool keyCleared = false;
-    // a stored key only ever goes to the origin it was saved for: moving the connector elsewhere
-    // forgets it unless a key comes with the move (AIGW-1)
-    if (!newUrl.empty() && originOf(newUrl) != originOf(jstr(*cur, "baseUrl")) && !newKey && !jstr(*cur, "apiKey").empty()) { (*cur)["apiKey"] = ""; keyCleared = true; }
+    // a stored key only ever goes to the base URL it was saved for: any move forgets it unless a key
+    // comes with the move (AIGW-1, AG-7)
+    if (!newUrl.empty() && newUrl != trimSlash(jstr(*cur, "baseUrl")) && !newKey && !jstr(*cur, "apiKey").empty()) { (*cur)["apiKey"] = ""; keyCleared = true; }
     if (!newUrl.empty()) (*cur)["baseUrl"] = newUrl;
     if (newKey) (*cur)["apiKey"] = in["apiKey"];
     if (in.contains("enabled") && in["enabled"].is_boolean()) (*cur)["enabled"] = in["enabled"];
@@ -422,6 +454,9 @@ std::string AiGatewayCoreImpl::saveConnector(std::string connectorJson) {
     // "local" (on this device) is only true for this computer's own address (AIGW-6)
     if (presetId == "custom" && in.contains("privacy") && in["privacy"].is_string() && tierRank(in["privacy"]) >= 0) (*cur)["privacy"] = in["privacy"];
     if (presetId == "custom" && jstr(*cur, "privacy") == "local" && !isLoopbackUrl(jstr(*cur, "baseUrl"))) (*cur)["privacy"] = "standard";
+    // an enclave tier needs proof the gateway can check: a remote custom URL can't claim one (AG-2);
+    // a proxy on this computer that verifies the enclave itself can
+    if (presetId == "custom" && (jstr(*cur, "privacy") == "tee" || jstr(*cur, "privacy") == "tee-e2ee") && !isLoopbackUrl(jstr(*cur, "baseUrl"))) (*cur)["privacy"] = "standard";
     saveConnectors();
     post([this, id] { fetchModels(id, ""); });
     json res = {{"ok", true}, {"id", id}};
@@ -429,6 +464,7 @@ std::string AiGatewayCoreImpl::saveConnector(std::string connectorJson) {
     return res.dump();
 }
 std::string AiGatewayCoreImpl::removeConnector(std::string id) {
+    if (!viewCaller()) return denied();
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     if (isModuleConnector(id) || userAddedModule(id)) {
         if (!userAddedModule(id)) return json({{"ok", false}, {"error", "this connector is a module: uninstall it in Basecamp to remove it"}}).dump();
@@ -454,7 +490,15 @@ std::string AiGatewayCoreImpl::removeConnector(std::string id) {
 std::string AiGatewayCoreImpl::tierFor(const json& c, const json& m) const {
     const json p = presetFor(jstr(c, "preset"));
     std::string tier = jstr(p, "privacy", "standard");
-    if (jstr(c, "preset") == "custom") tier = jstr(c, "privacy", "standard");
+    if (jstr(c, "preset") == "custom") {
+        tier = jstr(c, "privacy", "standard");
+        if ((tier == "tee" || tier == "tee-e2ee") && !isLoopbackUrl(jstr(c, "baseUrl"))) tier = "standard";   // AG-2, also for an edited file
+        if (tier == "local" && !isLoopbackUrl(jstr(c, "baseUrl"))) tier = "standard";
+        return tierRank(tier) >= 0 ? tier : "standard";
+    }
+    // a preset moved to another server keeps none of the preset's promises (AG-3); a local runtime
+    // moved to another port of this computer is still local (checked below)
+    if (tier != "local" && !atPresetOrigin(jstr(p, "baseUrl"), jstr(c, "baseUrl"))) return "standard";
     const std::string mid = jstr(m, "id");
     if (p.contains("privacyField") && p["privacyField"].is_string()) {
         const json v = dig(m, p["privacyField"].get<std::string>());
@@ -495,6 +539,7 @@ std::string AiGatewayCoreImpl::models() {
     return modelsJson().dump();
 }
 std::string AiGatewayCoreImpl::refreshModels() {
+    if (!viewCaller()) return denied();
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     std::vector<std::string> ids;
     for (const auto& c : m_connectors) if (isEnabled(c)) ids.push_back(jstr(c, "id"));
@@ -502,6 +547,7 @@ std::string AiGatewayCoreImpl::refreshModels() {
     return json({{"ok", true}, {"connectors", ids.size()}}).dump();
 }
 std::string AiGatewayCoreImpl::testConnector(std::string id) {
+    if (!viewCaller()) return denied();
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     if (connectorById(id).is_null()) return json({{"ok", false}, {"error", "no such connector"}}).dump();
     auto j = std::make_shared<Job>();
@@ -518,6 +564,7 @@ void AiGatewayCoreImpl::fetchModels(const std::string& connectorId, const std::s
     { std::lock_guard<std::recursive_mutex> lk(m_mtx); c = connectorById(connectorId); }
     if (c.is_null()) return;
     QNetworkRequest rq(QUrl(QString::fromStdString(jstr(c, "baseUrl") + "/models")));
+    rq.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);   // a redirect would carry the key elsewhere (AG-7)
     rq.setTransferTimeout(20000);
     if (!jstr(c, "apiKey").empty()) rq.setRawHeader("Authorization", QByteArray::fromStdString("Bearer " + jstr(c, "apiKey")));
     rq.setRawHeader("Accept", "application/json");
@@ -591,7 +638,7 @@ void AiGatewayCoreImpl::fetchModels(const std::string& connectorId, const std::s
 std::string AiGatewayCoreImpl::chat(std::string caller, std::string requestJson) {
     json req;
     try { req = json::parse(requestJson); } catch (...) { return json({{"ok", false}, {"error", "the request isn't JSON"}}).dump(); }
-    return startChat(caller, req, nullptr).dump();
+    return startChat(appName(caller), req, nullptr).dump();
 }
 json AiGatewayCoreImpl::startChat(const std::string& caller0, const json& req0, Sink sink) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
@@ -694,6 +741,7 @@ void AiGatewayCoreImpl::runChat(std::shared_ptr<Job> j, json body) {
     if (c.is_null()) { finishJob(j, "error", "the connector was removed"); return; }
     if (jstr(c, "preset") == "module") { runModuleChat(j, body); return; }
     QNetworkRequest rq(QUrl(QString::fromStdString(jstr(c, "baseUrl") + "/chat/completions")));
+    rq.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);   // a redirect would carry the key elsewhere (AG-7)
     rq.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     if (!jstr(c, "apiKey").empty()) rq.setRawHeader("Authorization", QByteArray::fromStdString("Bearer " + jstr(c, "apiKey")));
     rq.setRawHeader("Accept", j->stream ? "text/event-stream" : "application/json");
@@ -908,7 +956,7 @@ std::string AiGatewayCoreImpl::openSession(std::string caller, std::string sessi
     if (pick.is_null()) return json({{"ok", false}, {"error", all.empty() ? "no AI connector is set up yet - add one in AI Gateway" : "no available model meets the required privacy (" + minPrivacy + ")"}}).dump();
     auto se = std::make_shared<Session>();
     se->id = "ses-" + randomHex(16);   // also the capability: only the app that got the answer knows it
-    se->caller = caller.empty() ? "unknown" : caller.substr(0, 64);
+    se->caller = appName(caller);
     se->title = jstr(in, "title").substr(0, 200);
     se->model = jstr(pick, "id"); se->minPrivacy = minPrivacy;
     se->system = jstr(in, "system"); se->document = jstr(in, "document");
@@ -993,8 +1041,11 @@ std::string AiGatewayCoreImpl::sessions() {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     expireSessions();
     json out = json::array();
+    // the view lists every session (the user's overview); an app only its own
+    const bool all = viewCaller();
+    const std::string me = all ? std::string() : appName("");
     for (const auto& [id, se] : m_sessions)
-        out.push_back({{"handle", id.substr(0, 12)}, {"caller", se->caller}, {"title", se->title}, {"model", se->model}, {"minPrivacy", se->minPrivacy},
+        if (all || se->caller == me) out.push_back({{"handle", id.substr(0, 12)}, {"caller", se->caller}, {"title", se->title}, {"model", se->model}, {"minPrivacy", se->minPrivacy},
                        {"turns", se->history.size() / 2}, {"documentChars", se->document.size()}, {"sentChars", se->sentChars}, {"createdAt", se->createdMs},
                        {"lastUsedAt", se->lastUsedMs}, {"busy", !se->jobId.empty()}});
     return out.dump();
@@ -1005,10 +1056,12 @@ std::string AiGatewayCoreImpl::closeSession(std::string sessionId) {
         std::lock_guard<std::recursive_mutex> lk(m_mtx);
         // the full id (the app that owns it) or the short handle sessions() shows (the user's End button);
         // a handle can only end a session, never read or continue it (AIGW-2)
+        // a handle only from the view: an app needs the full id of a session that is its own
+        const bool view = viewCaller();
         auto it = m_sessions.find(sessionId);
-        if (it == m_sessions.end() && sessionId.size() == 12 && startsWith(sessionId, "ses-"))
+        if (it == m_sessions.end() && view && sessionId.size() == 12 && startsWith(sessionId, "ses-"))
             for (auto i2 = m_sessions.begin(); i2 != m_sessions.end(); ++i2) if (startsWith(i2->first, sessionId)) { it = i2; break; }
-        if (it == m_sessions.end()) return json({{"ok", false}, {"error", "no such session"}}).dump();
+        if (it == m_sessions.end() || (!view && it->second->caller != appName(""))) return json({{"ok", false}, {"error", "no such session"}}).dump();
         running = it->second->jobId;
         m_sessions.erase(it);
     }
@@ -1068,11 +1121,14 @@ std::string AiGatewayCoreImpl::cancel(std::string jobId) {
 // ── settings, usage, local endpoint ─────────────────────────────────────────────────
 std::string AiGatewayCoreImpl::settings() {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    // an app needs no more than the user's privacy floor and default model (instructions are the user's)
+    if (!viewCaller()) return json({{"defaultModel", m_settings.value("defaultModel", json())}, {"minPrivacy", m_settings.value("minPrivacy", json())}}).dump();
     json s = m_settings;
     s["server"].erase("token");   // serverInfo() gives it to the view
     return s.dump();
 }
 std::string AiGatewayCoreImpl::setSettings(std::string settingsJson) {
+    if (!viewCaller()) return denied();
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     json in;
     try { in = json::parse(settingsJson); } catch (...) { return json({{"ok", false}, {"error", "not JSON"}}).dump(); }
@@ -1129,7 +1185,12 @@ std::string AiGatewayCoreImpl::setSettings(std::string settingsJson) {
 }
 std::string AiGatewayCoreImpl::usage() {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
-    return m_usage.dump();
+    if (viewCaller()) return m_usage.dump();
+    // an app sees its own usage only
+    const std::string me = appName("");
+    json apps = json::object();
+    if (m_usage.contains("apps") && m_usage["apps"].is_object() && m_usage["apps"].contains(me)) apps[me] = m_usage["apps"][me];
+    return json({{"apps", apps}}).dump();
 }
 bool AiGatewayCoreImpl::checkServerToken(const std::string& bearer) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
@@ -1153,12 +1214,14 @@ void AiGatewayCoreImpl::applyServer() {
     m_serverError.clear();
 }
 std::string AiGatewayCoreImpl::serverInfo() {
+    if (!viewCaller()) return denied();
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     const int port = m_settings["server"].value("port", 11500);
     return json({{"running", m_server != nullptr}, {"enabled", m_settings["server"].value("enabled", false)}, {"port", port},
                  {"url", "http://127.0.0.1:" + std::to_string(port) + "/v1"}, {"token", jstr(m_settings["server"], "token")}, {"error", m_serverError}}).dump();
 }
 std::string AiGatewayCoreImpl::rotateServerToken() {
+    if (!viewCaller()) return denied();
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     m_settings["server"]["token"] = "aigw-" + randomHex(20);
     saveSettings();
@@ -1384,10 +1447,6 @@ namespace {
 constexpr size_t kMaxChats = 500;
 constexpr size_t kMaxChatBytes = 4u << 20;
 constexpr size_t kMaxChatMessages = 2000;
-bool viewCaller() {
-    const auto& c = logos::currentCaller();
-    return c.isModule("ai_gateway_backend") || c.isModule("ai_gateway");
-}
 bool chatIdOk(const std::string& id) {
     if (id.size() < 8 || id.size() > 64) return false;
     for (char ch : id) if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;

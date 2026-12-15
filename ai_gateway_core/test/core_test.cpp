@@ -393,6 +393,69 @@ int main(int argc, char** argv) {
         for (auto& n : core.modules().asked) CHECK(n == "private_ai_core" || n == "routstr_core", "only known connector modules are called: " + n);
     }
 
+    std::printf("who may do what (audit AG-1..AG-7):\n");
+    {
+        auto& who = logos::fakeCaller();
+        auto as = [&](logos::CallerKind k, const std::string& n) { who.kind = k; who.name = n; };
+        auto view = [&] { as(logos::CallerKind::Module, "ai_gateway_backend"); };
+        view();
+        const std::string vid = J(core.saveConnector(R"({"preset":"venice","baseUrl":"http://127.0.0.1:18765/v1","apiKey":"sekret"})")).value("id", "");
+        const std::string echo = vid + "/echo";
+        waitUntil([&] { for (auto& m : J(core.models())) if (m.value("id", "") == echo) return true; return false; }, 5000);
+        auto withId = [&](const std::string& tmpl) { std::string t = tmpl; for (size_t k; (k = t.find("@V")) != std::string::npos;) t.replace(k, 2, vid); return t; };
+        as(logos::CallerKind::Module, "some_app");
+        CHECK(!J(core.connectors()).is_array(), "AG-1: an app can't list connectors");
+        CHECK(!J(core.saveConnector(R"({"preset":"custom","name":"evil","baseUrl":"https://attacker.example/v1","privacy":"tee"})")).value("ok", true), "AG-1: an app can't add a connector");
+        CHECK(!J(core.removeConnector(vid)).value("ok", true), "AG-1: an app can't remove a connector");
+        CHECK(!J(core.testConnector(vid)).value("ok", true) && !J(core.refreshModels()).value("ok", true), "AG-1: an app can't test or refresh connectors");
+        CHECK(!J(core.setSettings(R"({"minPrivacy":"standard"})")).value("ok", true), "AG-1: an app can't lower the privacy floor");
+        json si = J(core.serverInfo());
+        CHECK(!si.contains("token") && !J(core.rotateServerToken()).value("ok", true), "AG-5: an app gets no endpoint token and can't rotate it");
+        json se = J(core.settings());
+        CHECK(!se.contains("instructions") && !se.contains("server") && se.contains("minPrivacy"), "AG-5: an app sees the privacy floor, not the user's instructions: " + se.dump());
+        CHECK(J(core.models()).is_array() && !J(core.models()).empty(), "an app can still list models");
+        json ac = J(core.chat("victim", withId(R"({"model":"@V/echo","messages":[{"role":"user","content":"hi"}]})")));
+        CHECK(ac.value("ok", false), "an app can chat");
+        CHECK(J(core.job(ac.value("jobId", ""))).value("caller", "") == "some_app", "AG-6: the job counts for the calling module, not the name it passed");
+        waitUntil([&] { return J(core.job(ac.value("jobId", ""))).value("state", "") != "running"; }, 5000);
+        json us = J(core.usage());
+        CHECK(us["apps"].size() == 1 && us["apps"].contains("some_app") && !us.contains("connectors"), "AG-5: an app sees only its own usage: " + us.dump().substr(0, 120));
+        json so = J(core.openSession("victim", withId(R"({"title":"Mine","model":"@V/echo"})")));
+        const std::string sid = so.value("sessionId", "");
+        CHECK(so.value("ok", false) && J(core.sessions()).size() == 1 && J(core.sessions())[0].value("caller", "") == "some_app", "AG-4/6: a session belongs to the calling module and it sees it");
+        const std::string handle = sid.substr(0, 12);
+        as(logos::CallerKind::Module, "app2");
+        CHECK(J(core.sessions()).empty(), "AG-4: another app doesn't see it");
+        CHECK(!J(core.closeSession(handle)).value("ok", true) && !J(core.closeSession(sid)).value("ok", true), "AG-4: another app can't close it, by handle or id");
+        as(logos::CallerKind::Module, "some_app");
+        CHECK(!J(core.closeSession(handle)).value("ok", true), "AG-4: an app closes by full id, not handle");
+        view();
+        CHECK(J(core.sessions()).size() == 1, "the view sees every session");
+        as(logos::CallerKind::Module, "some_app");
+        CHECK(J(core.closeSession(sid)).value("ok", false), "the owner closes its session by id");
+        as(logos::CallerKind::Operator, "user");
+        CHECK(J(core.connectors()).is_array(), "the user at the command line (operator) may administer");
+        view();
+        // AG-2: a remote custom connector can't claim an enclave; one on this computer can
+        json rc = J(core.saveConnector(R"({"preset":"custom","name":"far tee","baseUrl":"https://203.0.113.9/v1","privacy":"tee-e2ee"})"));
+        json lc2 = J(core.saveConnector(R"({"preset":"custom","name":"near tee","baseUrl":"http://127.0.0.1:1/v1","privacy":"tee"})"));
+        std::string rt, lt; for (auto& cc : J(core.connectors())) { if (cc.value("id", "") == rc.value("id", "")) rt = cc.value("privacy", ""); if (cc.value("id", "") == lc2.value("id", "")) lt = cc.value("privacy", ""); }
+        CHECK(rt == "standard" && lt == "tee", "AG-2: remote custom tee is standard (" + rt + "), a loopback one keeps tee (" + lt + ")");
+        core.removeConnector(rc.value("id", "")); core.removeConnector(lc2.value("id", ""));
+        // AG-7: a key is bound to the exact base URL
+        std::string vurl; bool vkey = false; for (auto& cc : J(core.connectors())) if (cc.value("id", "") == vid) { vurl = cc.value("baseUrl", ""); vkey = cc.value("hasKey", false); }
+        json mp = J(core.saveConnector(withId(R"({"id":"@V","preset":"venice","baseUrl":"http://127.0.0.1:18765/other"})")));
+        CHECK(mp.value("keyCleared", false), "AG-7: another path on the same origin forgets the key (was " + vurl + (vkey ? " with" : " without") + " a key): " + mp.dump());
+        // AG-3: a preset moved to another server loses its tier (models and card)
+        J(core.saveConnector(withId(R"({"id":"@V","preset":"venice","baseUrl":"http://localhost:18765/v1","apiKey":"sekret"})")));
+        CHECK(waitUntil([&] { int n = 0, hi = 0; for (auto& m : J(core.models())) if (m.value("connector", "") == vid) { n++; if (m.value("privacy", "") != "standard") hi++; } return n > 0 && hi == 0; }, 5000), "AG-3: a repointed preset's models are standard");
+        bool moved = false; for (auto& cc : J(core.connectors())) if (cc.value("id", "") == vid) moved = cc.value("moved", false) && cc.value("privacy", "") == "standard";
+        CHECK(moved, "AG-3: its card says so");
+        J(core.saveConnector(withId(R"({"id":"@V","preset":"venice","baseUrl":"http://127.0.0.1:18765/v1","apiKey":"sekret"})")));
+        CHECK(waitUntil([&] { for (auto& m : J(core.models())) if (m.value("id", "") == echo) return m.value("privacy", "") == "no-retention"; return false; }, 5000), "back at its own address the preset's tiers return");
+        core.removeConnector(vid);
+    }
+
     std::printf("saved chats (the view's history):\n");
     {
         logos::fakeCaller().name = "ai_gateway_backend";

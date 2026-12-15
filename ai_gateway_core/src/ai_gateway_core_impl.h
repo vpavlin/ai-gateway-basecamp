@@ -30,7 +30,7 @@ public:
     std::string about();
     // The built-in connector presets (providers, links, onboarding steps, privacy) as a JSON array
     std::string presets();
-    // Configured connectors (keys masked to the last 4 characters) as a JSON array
+    // Configured connectors (keys masked to the last 4 characters) as a JSON array. Like every call that changes the gateway (saveConnector, removeConnector, testConnector, refreshModels, setSettings, serverInfo, rotateServerToken), only the AI Gateway app or the user (logosctl) may call it; an app gets {ok:false}
     std::string connectors();
     // Add or update a connector: {id?, preset, name?, baseUrl?, apiKey?, enabled?}. An empty or absent apiKey keeps the stored one, unless the base URL moves to another origin: then the key is forgotten. Returns {ok, id, keyCleared?}
     std::string saveConnector(std::string connectorJson);
@@ -42,7 +42,7 @@ public:
     std::string models();
     // Re-read every enabled connector's model list (async): {ok}
     std::string refreshModels();
-    // Start a chat completion. caller names the app asking; requestJson is an OpenAI chat request (response_format and tools pass through) plus optional {connector, minPrivacy, responseFormat}. Returns {ok, jobId, watchId, model, connector, privacy} or {ok:false, error}. Keep jobId to yourself: job(jobId) returns the answer; events only carry watchId
+    // Start a chat completion. The app is the calling module (the runtime says which; caller only counts when the AI Gateway app acts for an app); requestJson is an OpenAI chat request (response_format and tools pass through) plus optional {connector, minPrivacy, responseFormat}. Returns {ok, jobId, watchId, model, connector, privacy} or {ok:false, error}. Keep jobId to yourself: job(jobId) returns the answer; events only carry watchId
     std::string chat(std::string caller, std::string requestJson);
     // A job: {id, state: running|done|error|cancelled, text, message, model, connector, privacy, usage, error, caller, stats?: {ttftMs, totalMs, tokensPerSec, completionTokens, estimated}}
     std::string job(std::string jobId);
@@ -50,7 +50,7 @@ public:
     std::string jobDelta(std::string jobId, std::string sinceChars);
     // Stop a running job: {ok}
     std::string cancel(std::string jobId);
-    // {defaultModel, minPrivacy, pinnedModels: [model id], remoteAcknowledged, instructions: {global, apps: {app: text}}, server: {enabled, port}}
+    // {defaultModel, minPrivacy, pinnedModels: [model id], remoteAcknowledged, instructions: {global, apps: {app: text}}, server: {enabled, port}}; an app gets only {defaultModel, minPrivacy}
     std::string settings();
     // Change settings (partial JSON; instructions are merged, "" removes one); also starts or stops the local endpoint: {ok, settings}
     std::string setSettings(std::string settingsJson);
@@ -58,15 +58,15 @@ public:
     std::string serverInfo();
     // A new random token for the local endpoint: {ok, token}
     std::string rotateServerToken();
-    // Per-app, per-connector and per-model usage: {apps: {...}, connectors: {...}, models: {id: {runs, ttftSumMs, lastTtftMs, tpsRuns, tpsSumX10, lastTps}}}
+    // Per-app, per-connector and per-model usage (an app gets only {apps: {itself: ...}}): {apps: {...}, connectors: {...}, models: {id: {runs, ttftSumMs, lastTtftMs, tpsRuns, tpsSumX10, lastTps}}}
     std::string usage();
-    // Open a conversation the gateway keeps (ADR 0002). caller names the app; sessionJson is {title, model?, minPrivacy?, system?, document?}. Returns {ok, sessionId, model, privacy}. The AI Gateway view calls this after the user allows an ai.session intent
+    // Open a conversation the gateway keeps (ADR 0002). It belongs to the calling module (caller only counts from the AI Gateway app, which opens sessions for an app after an ai.session intent); sessionJson is {title, model?, minPrivacy?, system?, document?}. Returns {ok, sessionId, model, privacy}. The AI Gateway view calls this after the user allows an ai.session intent
     std::string openSession(std::string caller, std::string sessionJson);
     // One turn in a session: {message? | messages?, document?, context? (this call only, never kept), responseFormat?, tools?, toolChoice?, historyChars?, resetHistory?, temperature?, maxTokens?}. Only what is new is sent; the gateway adds the history. Returns {ok, jobId, watchId, model, privacy} like chat()
     std::string sessionChat(std::string sessionId, std::string turnJson);
-    // Open sessions, without their ids: [{handle, caller, title, model, minPrivacy, turns, documentChars, sentChars, createdAt, lastUsedAt, busy}]. A handle can only close a session
+    // Open sessions, without their ids: [{handle, caller, title, model, minPrivacy, turns, documentChars, sentChars, createdAt, lastUsedAt, busy}]: all of them for the AI Gateway app, an app's own for an app. A handle can only close a session, and only from the AI Gateway app
     std::string sessions();
-    // End a session by its id or its handle (stops a running answer, forgets its history): {ok}
+    // End a session (stops a running answer, forgets its history): an app by the full id of its own session, the AI Gateway app also by handle: {ok}
     std::string closeSession(std::string sessionId);
 
     // Saved chats of the AI Gateway view (only its own backend may call these): {ok, chats: [{id, title, model, turns, updatedAt}]}, newest first
