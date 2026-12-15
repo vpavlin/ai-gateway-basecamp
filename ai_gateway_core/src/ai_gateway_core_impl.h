@@ -57,8 +57,18 @@ public:
     std::string setSettings(std::string settingsJson);
     // The local OpenAI endpoint: {running, url, token, port, error}
     std::string serverInfo();
-    // A new random token for the local endpoint: {ok, token}
+    // A new random token for the local endpoint: {ok, token}. Connections open with the old token are closed
     std::string rotateServerToken();
+    // An app asks to use AI through the local OpenAI endpoint (for an agent loop that speaks the OpenAI API). The app is the calling module; reason is shown to the user (plain text, 200 characters at most). Returns {ok:true, url, token, app} once the user allowed the app (the token is the app's own: requests with it count as the app, like its own chat() calls), else {ok:false, code, error}: needs_approval (the user is asked in AI Gateway; call again later), denied, endpoint_off (the user can turn it on in AI Gateway -> Settings), starting, endpoint_error, anonymous, not_an_app, busy
+    std::string localEndpoint(std::string reason);
+    // Apps that asked for the local endpoint, without their tokens: {ok, apps: [{app, state: pending|approved|denied, reason, requestedAt, decidedAt, lastUsedAt}]}. Only the AI Gateway app may call it
+    std::string endpointApps();
+    // The user's answer to an app's request for the local endpoint, decision "allow" or "deny": {ok}. Allowing an app turns the endpoint on if it was off. Only the AI Gateway app may call it
+    std::string decideEndpointApp(std::string app, std::string decision);
+    // Take an app's access away: its token stops working at once and its open connections are closed; it asks again with localEndpoint. {ok}. Only the AI Gateway app may call it
+    std::string revokeEndpointApp(std::string app);
+    // A new token for an app: an app may rotate only its own (app is ignored) and gets {ok, token}; the AI Gateway app may rotate any app's and gets {ok}. The old token stops working at once
+    std::string rotateAppToken(std::string app);
     // Per-app, per-connector and per-model usage (an app gets only {apps: {itself: ...}}): {apps: {...}, connectors: {...}, models: {id: {runs, ttftSumMs, lastTtftMs, tpsRuns, tpsSumX10, lastTps}}}
     std::string usage();
     // Open a conversation the gateway keeps (ADR 0002). It belongs to the calling module (caller only counts from the AI Gateway app, which opens sessions for an app after an ai.session intent); sessionJson is {title, model?, minPrivacy?, system?, document?}. Returns {ok, sessionId, model, privacy}. The AI Gateway view calls this after the user allows an ai.session intent
@@ -99,7 +109,11 @@ private:
     // used by the local endpoint: start a job from an already-parsed request, with a sink for its updates
     json startChat(const std::string& caller, const json& req, Sink sink);
     json modelsJson();
-    bool checkServerToken(const std::string& bearer);
+    // the app a local-endpoint token belongs to: "local endpoint" for the user's shared token, an
+    // approved app's name for its own token, "" for anything else (constant time over every token)
+    std::string serverTokenApp(const std::string& bearer);
+    // close every local-endpoint connection that authenticated as this app (on the module thread)
+    void dropEndpointApp(const std::string& app);
     void cancelJob(const std::string& id);
     void setupDataDir();
     void load();
@@ -155,6 +169,7 @@ private:
     QNetworkAccessManager* m_net = nullptr;
     aigw::LocalServer* m_server = nullptr;
     std::string m_serverError;
+    std::map<std::string, long long> m_endpointLastUsed;   // app -> last request on the local endpoint (not saved)
     std::string m_dataError;   // why there is no data directory (nothing is read or saved then)
     // connector modules' clients, one per module; members (not statics) so they go with this object (AG-R3-8)
     std::map<std::string, std::unique_ptr<logos::LpClient>> m_clients;

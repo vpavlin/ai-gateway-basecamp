@@ -18,7 +18,7 @@
    "preset": "venice",
    "name": "Venice",
    "baseUrl": "https://api.venice.ai/api/v1",
-   "apiKey": "vnc_\u2022\u2022\u2022\u2022a1b2",
+   "apiKey": "vnc_••••a1b2",
    "hasKey": true,
    "enabled": true,
    "models": 3,
@@ -33,7 +33,7 @@
    "preset": "morpheus",
    "name": "Morpheus",
    "baseUrl": "https://api.mor.org/api/v1",
-   "apiKey": "sk-\u2022\u2022\u2022\u20229z9z",
+   "apiKey": "sk-••••9z9z",
    "hasKey": true,
    "enabled": true,
    "models": 0,
@@ -188,5 +188,42 @@
    "busy": false,
    "sentChars": 48211
   }
- ]
+ ],
+ "endpointApps": {
+  "ok": true,
+  "apps": [
+   {
+    "app": "agent_runner_core",
+    "state": "pending",
+    "reason": "Run your coding agents (pi, OpenCode) on your own models",
+    "requestedAt": 1797360000000,
+    "decidedAt": 0,
+    "lastUsedAt": null
+   },
+   {
+    "app": "zine_press_core",
+    "state": "approved",
+    "reason": "Suggest layouts for your booklet",
+    "requestedAt": 1797300000000,
+    "decidedAt": 1797300100000,
+    "lastUsedAt": 1797350000000
+   },
+   {
+    "app": "noisy_app",
+    "state": "denied",
+    "reason": "Ads",
+    "requestedAt": 1797200000000,
+    "decidedAt": 1797200100000,
+    "lastUsedAt": null
+   }
+  ]
+ },
+ "chatStore": {
+  "ok": true,
+  "id": "chat-0001"
+ },
+ "chatList": {
+  "ok": true,
+  "chats": []
+ }
 }

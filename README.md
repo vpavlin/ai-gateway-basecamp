@@ -9,7 +9,7 @@ labelled.
 - **`ai_gateway`** (view): chat, connector onboarding, settings, and the **`ai.ask` / `ai.chat`
   intents** other apps call.
 
-Status: **core 0.2.11, view 0.4.6**. Remote providers are hidden until the user acknowledges a warning (ADR 0003 covers the security review). Source: https://github.com/vpavlin/ai-gateway-basecamp. Issues: https://github.com/vpavlin/ai-gateway-basecamp/issues
+Status: **core 0.2.12, view 0.4.7**. Remote providers are hidden until the user acknowledges a warning (ADR 0003 covers the security review). Source: https://github.com/vpavlin/ai-gateway-basecamp. Issues: https://github.com/vpavlin/ai-gateway-basecamp/issues
 Design: `docs/adr/0001-architecture.md`;
 research: `docs/research-providers.md`, `docs/research-private-relay.md`; open questions:
 `QUESTIONS.md`.
@@ -147,6 +147,42 @@ The document can be up to 1 MB through `sessionChat`, but only 64 KB through the
 `/v1/chat/completions`, streaming included: a request with `stream: true` is always answered as SSE, tool
 calls included (`delta.tool_calls`), with the provider's own `finish_reason`. Bodies need a
 `Content-Length` (chunked bodies get 411).
+
+**An app that runs its own agent loop (an OpenAI client): ask for the local endpoint (ADR 0005).** Your app
+gets a token of its own, so its requests count as your app (usage, limits, the user's instructions for it),
+and the user can take it away. Call it from your core or backend module:
+
+```
+localEndpoint(reason: string) -> JSON string
+  {"ok":true, "url":"http://127.0.0.1:11500/v1", "token":"aigw-app-…", "app":"your_module"}
+  {"ok":false, "code":"needs_approval" | "denied" | "endpoint_off" | "starting" | "endpoint_error"
+                     | "anonymous" | "not_an_app" | "busy", "error":"…"}
+```
+
+1. Call `localEndpoint("Run your coding agents on your own models")`. The reason is shown to the user as
+   plain text (200 characters at most).
+2. `needs_approval`: AI Gateway shows "<app> wants to use AI through the local endpoint: <reason>" with
+   Allow / Deny. Call again every few seconds (or when your user comes back) until it changes.
+3. `ok:true`: give `url` and `token` to your OpenAI client (`Authorization: Bearer <token>`). Call
+   `localEndpoint` again at each start rather than keeping the token: the user may have revoked or rotated it.
+4. A request answered 401 means the token was revoked or replaced: call `localEndpoint` again.
+
+Error codes:
+- `denied`: the user said no. It stays no until the user removes the entry in Settings.
+- `endpoint_off`: the user turned the endpoint off. Tell them: AI Gateway -> Settings -> Local endpoint.
+  (Allowing an app turns the endpoint on if it was off; turning it off later is respected.)
+- `starting` (call again in a moment), `endpoint_error` (it can't listen; `error` says why).
+- `anonymous` (call from a core or backend module, not from QML), `not_an_app` (a reserved name),
+  `busy` (too many apps are waiting for the user's answer).
+
+`rotateAppToken("")` gives your app a new token (the old one stops at once). In Settings, under "Apps using
+the endpoint", the user sees every app that asked, when it last used the endpoint, and can Allow, Deny,
+Revoke or rotate its token. Revoking or rotating closes the app's open connections at once.
+
+Requests: everything OpenCode and pi send by default works (`stream_options`, `store`, `user`,
+`prompt_cache_key`/`_retention` are dropped; `max_completion_tokens`, `tool_choice`,
+`parallel_tool_calls`, `reasoning_effort`, `verbosity` are passed on). Provider-specific extras
+(`chat_template_kwargs`, `enable_thinking`, `thinking`, …) are refused by name with a 400.
 
 ## Build and test
 

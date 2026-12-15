@@ -49,9 +49,27 @@ public:
         responses << QString("%1 %2 %3 %4").arg(id).arg(ok).arg(QString::fromUtf8(QJsonDocument::fromVariant(v).toJson(QJsonDocument::Compact))).arg(err);
         fprintf(stderr, "RESPOND %s\n", responses.last().toUtf8().constData());
     }
+    // the view (0.4.x) calls the core through its backend module: logos.module("ai_gateway").call(id, method, argsJson),
+    // answered later by the backend's reply(id, result) signal
+    Q_INVOKABLE QObject* module(const QString&) { return backend; }
+    QObject* backend = nullptr;
 signals:
     void moduleEventReceived(const QString& module, const QString& event, const QVariant& data);
     void intentRequested(const QString& requestId, const QString& intent, const QVariantMap& params, const QString& requesterName);
+};
+
+class MockBackend : public QObject {
+    Q_OBJECT
+public:
+    MockLogos* logos = nullptr;
+    Q_INVOKABLE void call(const QString& id, const QString& method, const QString& argsJson) {
+        QVariantList args = QJsonDocument::fromJson(argsJson.toUtf8()).array().toVariantList();
+        const QString r = logos->callModule("ai_gateway_core", method, args);
+        QTimer::singleShot(0, this, [this, id, r] { emit reply(id, r); });
+    }
+signals:
+    void reply(const QString& id, const QString& result);
+    void moduleEvent(const QString& name, const QString& data);
 };
 
 int main(int argc, char** argv) {
@@ -61,6 +79,8 @@ int main(int argc, char** argv) {
     QFile f(argv[2]);
     if (!f.open(QIODevice::ReadOnly)) { fprintf(stderr, "can't read %s\n", argv[2]); return 2; }
     MockLogos logos; logos.fx = QJsonDocument::fromJson(f.readAll()).object();
+    MockBackend backend; backend.logos = &logos; logos.backend = &backend;
+    QQmlEngine::setObjectOwnership(&backend, QQmlEngine::CppOwnership);   // returned to JS by module(): not the engine's to delete
     QQuickView view; view.setResizeMode(QQuickView::SizeRootObjectToView); view.resize(1200, 800);
     view.engine()->rootContext()->setContextProperty("logos", &logos);
     view.setSource(QUrl::fromLocalFile(argv[1]));
@@ -85,7 +105,8 @@ int main(int argc, char** argv) {
     {
         root->setProperty("page", "connectors"); root->setProperty("editPreset", QVariant()); settle(200);
         QVariant lp, rp; QMetaObject::invokeMethod(root, "localPresets", Q_RETURN_ARG(QVariant, lp)); QMetaObject::invokeMethod(root, "remotePresets", Q_RETURN_ARG(QVariant, rp));
-        const bool hidden = !root->property("showRemote").toBool() && lp.toList().size() == 4 && rp.toList().size() == 5;
+        fprintf(stderr, "presets: %d local, %d remote\n", (int)lp.toList().size(), (int)rp.toList().size());
+        const bool hidden = !root->property("showRemote").toBool() && lp.toList().size() == 4 && rp.toList().size() == 6;
         view.grabWindow().save(out + "/connectors-local.png");
         QMetaObject::invokeMethod(root, "revealRemote"); settle(150);
         const bool warned = root->property("remoteWarningOpen").toBool() && !root->property("showRemote").toBool();
@@ -194,6 +215,18 @@ int main(int argc, char** argv) {
     if (!sess) g_errors++;
     root->setProperty("page", "apps"); settle(250);
     view.grabWindow().save(out + "/apps.png");
+    // an app asks for the local endpoint: the prompt over the page, and the list in Settings
+    root->setProperty("page", "chat"); settle(4500);
+    view.grabWindow().save(out + "/endpoint-ask.png");
+    root->setProperty("page", "settings"); settle(250);
+    if (auto* fl = root->findChild<QQuickItem*>("settingsFlick")) fl->setProperty("contentY", qMax(0.0, fl->property("contentHeight").toDouble() - fl->height()));
+    settle(250);
+    view.grabWindow().save(out + "/endpoint-apps.png");
+    QMetaObject::invokeMethod(root, "decideEndpoint", Q_ARG(QVariant, "agent_runner_core"), Q_ARG(QVariant, "allow"));
+    settle(200);
+    const bool allowed = logos.lastArgs.value("decideEndpointApp") == "allow";
+    fprintf(stderr, "endpoint app allowed: %s\n", allowed ? "yes" : "NO");
+    if (!allowed) g_errors++;
     fprintf(stderr, "QML errors: %d, intent answered: %s\n", g_errors, responded ? "yes" : "no");
     return (g_errors == 0 && responded) ? 0 : 1;
 }

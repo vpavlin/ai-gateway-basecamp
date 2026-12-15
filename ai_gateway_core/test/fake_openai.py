@@ -67,9 +67,10 @@ class H(BaseHTTPRequestHandler):
             self.wfile.write(("data: " + json.dumps(ch) + "\n\n").encode()); self.wfile.flush(); return
         if req.get("stream"):
             self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            pause = 0.3 if str(last).startswith("slow") else 0.01   # "slow…": an answer that takes seconds
             for i in range(0, len(reply), 4):
                 ch = {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": reply[i:i+4]}, "finish_reason": None}]}
-                self.wfile.write(("data: " + json.dumps(ch) + "\n\n").encode()); self.wfile.flush(); time.sleep(0.01)
+                self.wfile.write(("data: " + json.dumps(ch) + "\n\n").encode()); self.wfile.flush(); time.sleep(pause)
             end = {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
             self.wfile.write(("data: " + json.dumps(end) + "\n\n").encode())
             if want_usage:   # OpenAI's shape: one more chunk with empty choices and the usage

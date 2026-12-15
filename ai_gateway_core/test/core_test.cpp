@@ -11,6 +11,8 @@ struct AigwTest {
     static bool has(AiGatewayCoreImpl& c, const std::string& id);
     static std::string addFinished(AiGatewayCoreImpl& c, const std::string& app, size_t bytes, long long agoMs, bool withMessage = false);
     static bool serverRunning(AiGatewayCoreImpl& c);
+    static size_t running(AiGatewayCoreImpl& c, const std::string& app);
+    static std::string lastJobState(AiGatewayCoreImpl& c, const std::string& app);
     static size_t historyStart(const nlohmann::json& h, size_t budget, size_t maxMsgs);
     static size_t historyKeep(const nlohmann::json& h, size_t budget, size_t maxMsgs);
 };
@@ -559,7 +561,7 @@ int main(int argc, char** argv) {
         pump(300);
         // AG-R2-8: an app doesn't learn where the keys are
         as(logos::CallerKind::Module, "some_app");
-        CHECK(!J(core.about()).contains("dataDir") && J(core.about()).value("version", "") == "0.2.11", "AG-R2-8: about() gives an app the version, not the data directory");
+        CHECK(!J(core.about()).contains("dataDir") && J(core.about()).value("version", "") == "0.2.12", "AG-R2-8: about() gives an app the version, not the data directory");
         view();
         CHECK(J(core.about()).contains("dataDir"), "the view still sees it");
     }
@@ -1070,6 +1072,211 @@ int main(int argc, char** argv) {
         core.setSettings(R"({"server":{"enabled":false}})");
         CHECK(waitUntil([&] { return !J(core.serverInfo()).value("running", true); }, 3000) && J(core.serverInfo()).value("error", "x").empty(), "S3: stopped (after quick on/off toggles): not running, no error");
         squat.close();
+    }
+
+    std::printf("local endpoint for apps (0.2.12, ADR 0005):\n");
+    {
+        auto& who = logos::fakeCaller();
+        auto as = [&](logos::CallerKind k, const std::string& n) { who.kind = k; who.name = n; };
+        auto view = [&] { as(logos::CallerKind::Module, "ai_gateway_backend"); };
+        auto offThread = [&](const std::string& cmd) {
+            std::string out; bool done = false;
+            QThread* th = QThread::create([&] { out = sh(cmd); done = true; });
+            th->start();
+            waitUntil([&] { return done; }, 30000);
+            th->wait(); delete th;
+            return out;
+        };
+        const std::string P = "18830";
+        const std::string url = "http://127.0.0.1:" + P + "/v1/chat/completions";
+        view();
+        core.setSettings(R"({"server":{"enabled":false,"port":18830},"minPrivacy":"standard"})");
+        waitUntil([&] { return !J(core.serverInfo()).value("running", true); }, 3000);
+        std::string model;
+        for (auto& m : J(core.models())) if (m.value("model", "") == "echo") { model = m.value("id", ""); break; }
+        CHECK(!model.empty(), "an echo model to talk to (" + model + ")");
+        auto post = [&](const std::string& tok, const std::string& content) {
+            return offThread("curl -s -m 15 -w '\\n%{http_code}' -H 'Authorization: Bearer " + tok + "' -H 'Content-Type: application/json' -d '" +
+                             json({{"model", model}, {"messages", json::array({json({{"role", "user"}, {"content", content}})})}}).dump() + "' " + url);
+        };
+        auto code = [](const std::string& out) { const size_t nl = out.rfind('\n'); return nl == std::string::npos ? out : out.substr(nl + 1); };
+        auto bodyOf = [](const std::string& out) { const size_t nl = out.rfind('\n'); return J(nl == std::string::npos ? "" : out.substr(0, nl)); };
+        auto hold = [&](const std::string& tok, const std::string& mode, const std::string& content) {
+            auto* p = new QProcess();
+            p->start("python3", {QString::fromStdString(dir + "/hold_conn.py"), QString::fromStdString(P), QString::fromStdString(tok), QString::fromStdString(mode), QString::fromStdString(content), QString::fromStdString(model)});
+            p->waitForStarted();
+            return p;
+        };
+        auto holdResult = [&](QProcess* p) {
+            waitUntil([&] { return p->state() == QProcess::NotRunning; }, 25000);
+            json r = J(p->readAllStandardOutput().toStdString());
+            delete p;
+            return r;
+        };
+
+        // asking: the user is asked, the reason is shown as plain text
+        as(logos::CallerKind::Module, "agent_app");
+        json a = J(core.localEndpoint("Run my \xE2\x80\xAE" "coding\x07 agent\n\n   loop \xE2\x80\x8B" + std::string(400, 'x')));
+        CHECK(!a.value("ok", true) && a.value("code", "") == "needs_approval" && !a.contains("token"), "EP: an app that asks gets needs_approval, no token: " + a.dump());
+        CHECK(!J(core.endpointApps()).value("ok", true) && !J(core.decideEndpointApp("agent_app", "allow")).value("ok", true) && !J(core.revokeEndpointApp("agent_app")).value("ok", true),
+              "EP: an app can't list, allow or revoke endpoint apps");
+        CHECK(!J(core.rotateAppToken("agent_app")).value("ok", true), "EP: an app not allowed yet can't get a token by rotating");
+        view();
+        json ea = J(core.endpointApps());
+        json first = ea["apps"].empty() ? json() : ea["apps"][0];
+        const std::string reason = first.value("reason", "");
+        CHECK(ea.value("ok", false) && ea["apps"].size() == 1 && first.value("app", "") == "agent_app" && first.value("state", "") == "pending", "EP: the view lists the request as pending");
+        CHECK(reason.rfind("Run my coding agent loop xxx", 0) == 0 && reason.find('\x07') == std::string::npos && reason.find("\xE2\x80\xAE") == std::string::npos && reason.size() == 200,
+              "EP: the reason is plain text: no controls, no bidi override, whitespace collapsed, 200 characters (" + std::to_string(reason.size()) + ")");
+        CHECK(J(core.settings())["server"].is_object() && !J(core.settings())["server"].contains("apps"), "EP: settings() doesn't carry the endpoint apps");
+        CHECK(!J(core.localEndpoint("x")).value("ok", true) && J(core.localEndpoint("x")).value("code", "") == "not_an_app", "EP: the view itself uses serverInfo()");
+        as(logos::CallerKind::Host, "");
+        CHECK(J(core.localEndpoint("x")).value("code", "") == "anonymous", "EP: a caller the runtime can't name can't ask");
+        as(logos::CallerKind::Module, "ai_gateway");
+        CHECK(J(core.localEndpoint("x")).value("code", "") == "not_an_app", "EP: the gateway's own names can't hold an app token");
+
+        // deny
+        as(logos::CallerKind::Module, "denied_app");
+        CHECK(J(core.localEndpoint("please")).value("code", "") == "needs_approval", "EP: a second app asks");
+        view();
+        CHECK(J(core.decideEndpointApp("denied_app", "maybe")).value("ok", true) == false && J(core.decideEndpointApp("denied_app", "deny")).value("ok", false), "EP: the user denies it");
+        as(logos::CallerKind::Module, "denied_app");
+        CHECK(J(core.localEndpoint("please")).value("code", "") == "denied", "EP: a denied app gets denied, also when it asks again");
+
+        // allow: the endpoint turns on
+        view();
+        json dec = J(core.decideEndpointApp("agent_app", "allow"));
+        CHECK(dec.value("ok", false) && dec.value("endpointTurnedOn", false), "EP: allowing an app turns the endpoint on");
+        CHECK(waitUntil([&] { return J(core.serverInfo()).value("running", false); }, 3000), "EP: the endpoint runs");
+        as(logos::CallerKind::Module, "agent_app");
+        json ep = J(core.localEndpoint("Run my coding agent loop"));
+        const std::string tokA = ep.value("token", "");
+        CHECK(ep.value("ok", false) && ep.value("url", "") == "http://127.0.0.1:" + P + "/v1" && ep.value("app", "") == "agent_app" && tokA.rfind("aigw-app-", 0) == 0 && tokA.size() >= 9 + 48,
+              "EP: once allowed: {ok, url, token, app}, a token of 192 bits");
+        as(logos::CallerKind::Module, "app_b");
+        core.localEndpoint("b");
+        view();
+        core.decideEndpointApp("app_b", "allow");
+        const std::string shared = J(core.serverInfo()).value("token", "");
+        const std::string eaDump = J(core.endpointApps()).dump() + J(core.settings()).dump();
+        CHECK(eaDump.find(tokA) == std::string::npos && eaDump.find("aigw-app-") == std::string::npos, "EP: the view's lists never carry an app's token");
+        as(logos::CallerKind::Module, "app_b");
+        std::string tokB = J(core.localEndpoint("b")).value("token", "");
+        CHECK(!tokB.empty() && tokB != tokA && tokB != shared, "EP: every app has its own token");
+
+        // attribution: an app's token counts as the app
+        view();
+        core.setSettings(R"({"instructions":{"apps":{"agent_app":"Answer in haiku."}}})");
+        const std::string ra = post(tokA, "inspect");
+        CHECK(code(ra) == "200" && bodyOf(ra)["choices"][0]["message"].value("content", "") == "roles=system,user doc=", "EP: the user's instructions for the app apply to its token's requests: " + bodyOf(ra).dump().substr(0, 160));
+        const std::string rb = post(tokB, "inspect");
+        CHECK(code(rb) == "200" && bodyOf(rb)["choices"][0]["message"].value("content", "") == "roles=user doc=", "EP: and not to another app's");
+        CHECK(AigwTest::lastJobState(core, "agent_app") == "done" && AigwTest::lastJobState(core, "app_b") == "done", "EP: the jobs belong to the apps (finished-answer limits are per app)");
+        json us = J(core.usage());
+        CHECK(us["apps"]["agent_app"].value("requests", 0) >= 1 && us["apps"]["app_b"].value("requests", 0) >= 1, "EP: usage per app token");
+        as(logos::CallerKind::Module, "app_b");
+        CHECK(J(core.usage())["apps"].size() == 1 && J(core.usage())["apps"].contains("app_b"), "EP: an app sees only its own usage, endpoint requests included");
+        view();
+        CHECK(J(core.endpointApps())["apps"][0].value("lastUsedAt", json()).is_number() || J(core.endpointApps())["apps"][1].value("lastUsedAt", json()).is_number(), "EP: the view sees when an app last used the endpoint");
+
+        // tokens: unknown 401, the shared one works and counts as "local endpoint"
+        CHECK(code(post("aigw-app-" + std::string(48, '0'), "x")) == "401", "EP: an unknown token gets 401");
+        CHECK(code(post(tokA.substr(0, tokA.size() - 1), "x")) == "401" && code(post(tokA + "0", "x")) == "401", "EP: a token one character short or long gets 401");
+        CHECK(code(offThread("curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'Host: evil.example' -H 'Authorization: Bearer " + tokA + "' http://127.0.0.1:" + P + "/v1/models")) == "403"
+              && code(offThread("curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'Origin: http://evil.example' -H 'Authorization: Bearer " + tokA + "' http://127.0.0.1:" + P + "/v1/models")) == "403",
+              "EP: Host and Origin checks hold for app tokens");
+        const long sharedBefore = J(core.usage())["apps"]["local endpoint"].value("requests", 0L);
+        CHECK(code(post(shared, "shared")) == "200" && J(core.usage())["apps"]["local endpoint"].value("requests", 0L) == sharedBefore + 1, "EP: the user's shared token still works, counted as \"local endpoint\"");
+
+        // what OpenCode (AI SDK openai-compatible) and pi (pi-ai openai-completions) send by default passes
+        {
+            auto raw = [&](const std::string& tok, const json& body) {
+                const std::string bf = std::string(std::getenv("AIGW_TEST_TMP") ? std::getenv("AIGW_TEST_TMP") : "/tmp") + "/ep-body.json";
+                { std::ofstream f(bf); f << body.dump(); }
+                return offThread("curl -s -m 15 -w '\\n%{http_code}' -H 'Authorization: Bearer " + tok + "' -H 'Content-Type: application/json' --data-binary @" + bf + " " + url);
+            };
+            const json msgs = json::array({json({{"role", "system"}, {"content", "be brief"}}), json({{"role", "user"}, {"content", "agent"}})});
+            const json tools = json::array({json({{"type", "function"}, {"function", {{"name", "read"}, {"parameters", {{"type", "object"}}}}}})});
+            json pi = {{"model", model}, {"messages", msgs}, {"stream", true}, {"stream_options", {{"include_usage", true}}}, {"store", false}, {"max_completion_tokens", 512},
+                       {"temperature", 0.2}, {"tools", tools}, {"tool_choice", "auto"}, {"reasoning_effort", "low"}, {"prompt_cache_key", "s1"}, {"prompt_cache_retention", "24h"}};
+            const std::string rp = raw(tokB, pi);
+            CHECK(code(rp) == "200" && rp.find("tool_calls") != std::string::npos && rp.find("[DONE]") != std::string::npos, "EP: pi's request (stream_options, store, max_completion_tokens, tools, tool_choice, reasoning_effort, prompt_cache_*) is served");
+            json oc = {{"model", model}, {"messages", msgs}, {"stream", true}, {"stream_options", {{"include_usage", true}}}, {"max_tokens", 512}, {"temperature", 0.2},
+                       {"top_p", 1}, {"tools", tools}, {"tool_choice", "auto"}, {"parallel_tool_calls", true}, {"user", "x"}, {"verbosity", "low"}, {"seed", 1}};
+            const std::string ro = raw(tokB, oc);
+            CHECK(code(ro) == "200" && ro.find("[DONE]") != std::string::npos, "EP: OpenCode's request (stream_options, max_tokens, top_p, tools, parallel_tool_calls, user, verbosity) is served");
+            json ex = {{"model", model}, {"messages", msgs}, {"chat_template_kwargs", {{"enable_thinking", true}}}};
+            const std::string re = raw(tokB, ex);
+            CHECK(code(re) == "400" && bodyOf(re).dump().find("chat_template_kwargs") != std::string::npos, "EP: a provider-specific extra (chat_template_kwargs) is refused by name");
+        }
+
+        // caps per app token: 4 running per app; another app is not held up
+        {
+            std::vector<QProcess*> ps;
+            for (int i = 0; i < 4; i++) ps.push_back(hold(tokA, "stream", "slow cap " + std::to_string(i) + " padding padding"));
+            CHECK(waitUntil([&] { return AigwTest::running(core, "agent_app") == 4; }, 8000), "EP: four answers running for one app token");
+            const std::string fifth = post(tokA, "one too many");
+            CHECK(code(fifth) == "429", "EP: the fifth is refused with 429 (the app's own cap): " + code(fifth));
+            CHECK(code(post(tokB, "other app")) == "200", "EP: another app's token isn't held up by it");
+            int okDone = 0; for (auto* p : ps) if (holdResult(p).value("done", false)) okDone++;
+            CHECK(okDone == 4, "EP: the four finish (" + std::to_string(okDone) + ")");
+        }
+
+        // revoke: the token stops working at once, and what it opened is closed
+        {
+            QProcess* p = hold(tokA, "stream", "slow and long answer that keeps the connection open for a while yes");
+            CHECK(waitUntil([&] { return AigwTest::running(core, "agent_app") == 1; }, 8000), "EP: an app's answer is streaming");
+            pump(300);
+            view();
+            CHECK(J(core.revokeEndpointApp("agent_app")).value("ok", false), "EP: the user revokes the app");
+            json hr = holdResult(p);
+            CHECK(!hr.value("done", true) && hr.value("secs", 99.0) < 3.0, "EP: revoking closes the app's open connection at once: " + hr.dump());
+            CHECK(waitUntil([&] { return AigwTest::lastJobState(core, "agent_app") == "cancelled"; }, 3000), "EP: and its answer is cancelled");
+            CHECK(code(post(tokA, "after revoke")) == "401", "EP: the revoked token gets 401");
+            as(logos::CallerKind::Module, "agent_app");
+            CHECK(J(core.localEndpoint("again")).value("code", "") == "needs_approval", "EP: a revoked app asks the user again");
+        }
+
+        // rotate: by the app itself, and by the user; the old token stops at once, also mid-request
+        {
+            as(logos::CallerKind::Module, "app_b");
+            json rt = J(core.rotateAppToken("agent_app"));
+            const std::string tokB2 = rt.value("token", "");
+            CHECK(rt.value("ok", false) && !tokB2.empty() && tokB2 != tokB, "EP: an app rotates its own token (the name it passes is ignored)");
+            CHECK(code(post(tokB, "old")) == "401" && code(post(tokB2, "new")) == "200", "EP: the old token gets 401, the new one works");
+            QProcess* p = hold(tokB2, "partial", "a body that is still on its way");
+            pump(700);
+            view();
+            CHECK(J(core.rotateAppToken("app_b")).value("ok", false) && !J(core.rotateAppToken("app_b")).contains("token"), "EP: the user rotates an app's token (the view isn't given it)");
+            json hr = holdResult(p);
+            CHECK(hr.value("status", "") != "200", "EP: a request whose body was on its way when the token changed isn't served: " + hr.dump());
+            CHECK(code(post(tokB2, "x")) == "401", "EP: the rotated-away token gets 401");
+            const std::string shared2 = J(core.rotateServerToken()).value("token", "");
+            CHECK(code(post(shared, "x")) == "401" && code(post(shared2, "x")) == "200", "EP: rotating the shared token: the old one 401, the new one works");
+        }
+
+        // the endpoint is off: the app learns the user can turn it on
+        view();
+        core.setSettings(R"({"server":{"enabled":false}})");
+        waitUntil([&] { return !J(core.serverInfo()).value("running", true); }, 3000);
+        as(logos::CallerKind::Module, "app_b");
+        json off = J(core.localEndpoint("b"));
+        CHECK(off.value("code", "") == "endpoint_off" && off.value("error", "").find("Settings") != std::string::npos && !off.contains("token"), "EP: endpoint off: code endpoint_off, no token");
+
+        // kept across a restart; at most 20 apps waiting at once
+        view();
+        {
+            AiGatewayCoreImpl again;
+            again.fakeStart();
+            pump(200);
+            json ag = J(again.endpointApps());
+            std::map<std::string, std::string> st; for (auto& e : ag["apps"]) st[e.value("app", "")] = e.value("state", "");
+            CHECK(st["app_b"] == "approved" && st["denied_app"] == "denied" && st["agent_app"] == "pending", "EP: endpoint apps survive a restart");
+            for (int i = 0; i < 30; i++) { as(logos::CallerKind::Module, "flood_" + std::to_string(i)); again.localEndpoint("x"); }
+            as(logos::CallerKind::Module, "flood_99");
+            CHECK(J(again.localEndpoint("x")).value("code", "") == "busy", "EP: no more than 20 apps wait for the user at once");
+            view();
+        }
     }
 
     std::printf("saved chats (the view's history):\n");

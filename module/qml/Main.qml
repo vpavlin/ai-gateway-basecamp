@@ -36,6 +36,7 @@ Item {
     // the core's own state: {dataError} when it has no private data directory (nothing is saved then)
     property var aboutObj: ({})
     property var serverObj: ({})
+    property var endpointApps: []       // apps that asked for the local endpoint: [{app, state, reason, requestedAt, decidedAt, lastUsedAt}]
     property var usageObj: ({})
     property var sessionList: []
     // remote (non-local) providers: hidden until the user has read the warning once (settings.remoteAcknowledged)
@@ -155,6 +156,27 @@ Item {
         call("sessions", [], function (r) { var v = parse(r); if (v) sessionList = v })
         call("about", [], function (r) { var v = parse(r); if (v) aboutObj = v })
     }
+    // Apps that asked to use the local endpoint (localEndpoint in the core). Polled on its own timer, so a
+    // request shows up even while an answer streams; never a blocking call (the backend answers later).
+    function loadEndpointApps() {
+        call("endpointApps", [], function (r) { var v = parse(r); if (v && v.ok && Array.isArray(v.apps)) endpointApps = v.apps })
+    }
+    function pendingEndpointApps() { return endpointApps.filter(function (a) { return a.state === "pending" }) }
+    function decideEndpoint(app, decision) {
+        call("decideEndpointApp", [app, decision], function (r) {
+            var v = parse(r) || {}
+            if (!v.ok) toast(v.error || "Couldn't save the answer")
+            else if (decision === "allow") toast(v.endpointTurnedOn ? app + " may use the endpoint (it is on now)" : app + " may use the endpoint")
+            loadEndpointApps(); refresh()
+        })
+    }
+    function revokeEndpoint(app) {
+        call("revokeEndpointApp", [app], function (r) { var v = parse(r) || {}; toast(v.ok ? app + " can no longer use the endpoint" : (v.error || "Couldn't revoke")); loadEndpointApps() })
+    }
+    function rotateEndpoint(app) {
+        call("rotateAppToken", [app], function (r) { var v = parse(r) || {}; toast(v.ok ? app + " has a new token (the old one stopped working)" : (v.error || "Couldn't rotate")); loadEndpointApps() })
+    }
+    function whenText(ms) { return ms ? new Date(ms).toLocaleString(Qt.locale(), Locale.ShortFormat) : "never" }
     function bestModel(minTier) {
         var def = settingsObj.defaultModel || ""
         var best = null
@@ -446,10 +468,12 @@ Item {
     Timer { interval: 4000; repeat: true; running: root.page === "apps"; onTriggered: root.refresh() }
     Timer { id: toastTimer; interval: 3500; onTriggered: root.toastMsg = "" }
     Timer { interval: 4000; running: true; repeat: true; onTriggered: if (!root.chatJob && !root.intentJob) root.refresh() }
+    Timer { interval: 4000; running: true; repeat: true; onTriggered: root.loadEndpointApps() }
     Component.onCompleted: {
         call("presets", [], function (r) { var v = parse(r); if (v) presetList = v })
         loadChats()
         refresh()
+        loadEndpointApps()
     }
 
     // ── UI ──
@@ -740,7 +764,7 @@ Item {
                         message: "This connector follows the provider's documentation but hasn't been tried with a real key yet. If something doesn't work, please open an issue: " + root.issuesUrl
                     }
                     // custom: the tier chosen below (the saved one when editing), not the preset's default
-                    Text { readonly property string tier: edCol.p.id === "custom" ? edTier.value : edCol.p.privacy
+                    Text { readonly property string tier: edCol.p.id === "custom" ? edTier.value : (edCol.p.privacy || "standard")
                         textFormat: Text.PlainText; color: root.tierColor(tier); text: "Privacy: " + ((edCol.p.id !== "custom" && edCol.p.privacyNote) || ((root.tierNames[tier] || "") + " — " + (root.tierHelp[tier] || ""))); wrapMode: Text.Wrap; Layout.fillWidth: true }
                     Text { textFormat: Text.PlainText; visible: (edCol.p.steps || []).length > 0; text: "How to set it up"; color: root.cText; font.bold: true; Layout.topMargin: 6 }
                     Repeater { model: edCol.p.steps || []
@@ -846,6 +870,7 @@ Item {
 
             // ── Settings ──
             Flickable {
+                objectName: "settingsFlick"
                 anchors.fill: parent; anchors.margins: 18; contentHeight: setCol.implicitHeight; clip: true
                 visible: root.page === "settings"
                 ColumnLayout {
@@ -903,6 +928,38 @@ Item {
                         Field { id: tokField; Layout.preferredWidth: 360; readOnly: true; text: root.serverObj.token || "" }
                         Btn { text: "Copy"; onClicked: { tokField.selectAll(); tokField.copy(); root.toast("Token copied") } }
                         Btn { text: "New token"; onClicked: root.call("rotateServerToken", [], function () { root.refresh() }) }
+                    }
+                    Text { textFormat: Text.PlainText; text: "Apps using the endpoint"; color: root.cText; font.bold: true; Layout.topMargin: 10 }
+                    Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: 12
+                           text: root.endpointApps.length === 0
+                                 ? "No app has asked yet. An app that runs its own AI agent can ask to use the endpoint; you decide here. Each allowed app gets a token of its own, never the one above."
+                                 : "Each allowed app has a token of its own: its requests count as the app (usage, limits, your instructions for it). Revoke stops its token at once." }
+                    Repeater {
+                        model: root.endpointApps
+                        delegate: Rectangle {
+                            Layout.fillWidth: true; radius: 8; color: root.cSurface; border.color: modelData.state === "pending" ? root.cAccent : root.cBorder
+                            implicitHeight: epCol.implicitHeight + 20
+                            ColumnLayout {
+                                id: epCol; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 10; spacing: 4
+                                RowLayout {
+                                    Text { textFormat: Text.PlainText; text: modelData.app; color: root.cText; font.bold: true }
+                                    Text { textFormat: Text.PlainText; font.pixelSize: 12
+                                           color: modelData.state === "approved" ? root.cGood : modelData.state === "denied" ? root.cBad : root.cWarn
+                                           text: modelData.state === "approved" ? "Allowed" : modelData.state === "denied" ? "Denied" : "Waiting for you" }
+                                }
+                                Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: 12; visible: !!modelData.reason
+                                       text: "\u201c" + modelData.reason + "\u201d" }
+                                Text { textFormat: Text.PlainText; color: root.cTert; font.pixelSize: 11; visible: modelData.state === "approved"
+                                       text: "Last used: " + root.whenText(modelData.lastUsedAt) }
+                                RowLayout {
+                                    Btn { visible: modelData.state !== "approved"; primary: modelData.state === "pending"; text: "Allow"; onClicked: root.decideEndpoint(modelData.app, "allow") }
+                                    Btn { visible: modelData.state === "pending"; text: "Deny"; onClicked: root.decideEndpoint(modelData.app, "deny") }
+                                    Btn { visible: modelData.state === "approved"; text: "New token"; onClicked: root.rotateEndpoint(modelData.app) }
+                                    Btn { visible: modelData.state === "approved"; text: "Revoke"; onClicked: root.revokeEndpoint(modelData.app) }
+                                    Btn { visible: modelData.state === "denied"; text: "Forget"; onClicked: root.revokeEndpoint(modelData.app) }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1091,6 +1148,29 @@ Item {
                     }
                 }
                 Text { textFormat: Text.PlainText; text: "★ pins a model to the top of every list.  ↑↓ Enter to pick."; color: Theme.palette.textTertiary; font.pixelSize: 11; Layout.leftMargin: 4 }
+            }
+        }
+    }
+
+    // An app asks to use the local endpoint: shown over every page until the user answers
+    Rectangle {
+        id: epAsk
+        property var req: root.pendingEndpointApps().length ? root.pendingEndpointApps()[0] : null
+        visible: req !== null
+        anchors.top: parent.top; anchors.topMargin: 12; anchors.left: parent.left; anchors.leftMargin: 216; anchors.right: parent.right; anchors.rightMargin: 16
+        radius: 8; color: root.cRaised; border.color: root.cAccent
+        implicitHeight: askCol.implicitHeight + 24
+        ColumnLayout {
+            id: askCol; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 12; spacing: 6
+            Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cText; font.pixelSize: 14
+                   text: epAsk.req ? epAsk.req.app + " wants to use AI through the local endpoint" + (epAsk.req.reason ? ": " + epAsk.req.reason : "") : "" }
+            Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: 12
+                   text: "If you allow it, the app gets a token of its own for the OpenAI endpoint on this computer and can send requests to your models without asking again; they count as the app. "
+                         + (root.serverObj.enabled ? "" : "The endpoint is off: allowing turns it on. ") + "You can revoke it in Settings."
+                         + (root.pendingEndpointApps().length > 1 ? " (" + (root.pendingEndpointApps().length - 1) + " more waiting)" : "") }
+            RowLayout {
+                Btn { primary: true; text: "Allow"; onClicked: root.decideEndpoint(epAsk.req.app, "allow") }
+                Btn { text: "Deny"; onClicked: root.decideEndpoint(epAsk.req.app, "deny") }
             }
         }
     }

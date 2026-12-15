@@ -12,6 +12,7 @@
 #include <cctype>
 #include <ctime>
 #include <memory>
+#include <vector>
 
 using json = nlohmann::json;
 
@@ -55,6 +56,18 @@ LocalServer::~LocalServer() {
     }
     delete m_srv;
     m_srv = nullptr;
+}
+
+// A token stops working at once (revoked or rotated): what it opened is closed too. Each socket's
+// disconnected handler cancels the answer it was waiting for.
+void LocalServer::dropApp(const std::string& app) {
+    std::vector<QTcpSocket*> gone;
+    for (auto it = m_admitted.begin(); it != m_admitted.end();) {
+        if (!it->sock) { it = m_admitted.erase(it); continue; }
+        if (it->app == app) { gone.push_back(it->sock.data()); it = m_admitted.erase(it); continue; }
+        ++it;
+    }
+    for (QTcpSocket* s : gone) { s->abort(); s->deleteLater(); }
 }
 
 bool LocalServer::start(int port, std::string& error) {
@@ -104,10 +117,11 @@ void LocalServer::accept() {
         auto contentLength = std::make_shared<size_t>(0);
         auto method = std::make_shared<std::string>(), path = std::make_shared<std::string>();
         auto chunked = std::make_shared<bool>(false);
+        auto bearer = std::make_shared<std::string>(), app = std::make_shared<std::string>();   // the token, and the app it belongs to
         QObject::connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
         QTimer::singleShot(kHeaderTimeoutMs, s, [s, handled, admitted] { if (!*handled && !*admitted) { *handled = true; s->abort(); s->deleteLater(); } });
         QTimer::singleShot(kReadTimeoutMs, s, [s, handled] { if (!*handled) { *handled = true; s->abort(); s->deleteLater(); } });
-        auto onRead = [this, s, buf, handled, admitted, scanned, hdrEndAt, contentLength, method, path, chunked, counted] {
+        auto onRead = [this, s, buf, handled, admitted, scanned, hdrEndAt, contentLength, method, path, chunked, counted, bearer, app] {
             if (*handled) { s->readAll(); return; }
             // answered before it passed the checks (401, 403, /health, …): it waits no more, so it is
             // never what makes room for a newcomer (0.2.9 review #5)
@@ -169,17 +183,23 @@ void LocalServer::accept() {
             if (!origin.empty()) { *handled = true; sendError(s, 403, "Forbidden", "browser requests are not served", "invalid_request_error"); return; }
             if (*method == "GET" && *path == "/health") { *handled = true; send(s, 200, "OK", "application/json", "{\"ok\":true}"); return; }
             // every other route needs the token
-            const std::string bearer = auth.rfind("Bearer ", 0) == 0 ? auth.substr(7) : "";
-            if (!m_core->checkServerToken(bearer)) { *handled = true; sendError(s, 401, "Unauthorized", "missing or wrong token (AI Gateway -> Settings -> Local endpoint)", "invalid_api_key"); return; }
+            *bearer = auth.rfind("Bearer ", 0) == 0 ? auth.substr(7) : "";
+            *app = m_core->serverTokenApp(*bearer);
+            if (app->empty()) { *handled = true; sendError(s, 401, "Unauthorized", "missing or wrong token (AI Gateway -> Settings -> Local endpoint)", "invalid_api_key"); return; }
             if (*chunked) { *handled = true; sendError(s, 411, "Length Required", "chunked request bodies aren't supported: send the body with a Content-Length", "invalid_request_error"); return; }
             if (cl > kMaxRequest) { *handled = true; sendError(s, 413, "Payload Too Large", "request too large", "invalid_request_error"); return; }
             *contentLength = cl;
             *admitted = true;
             for (auto it = m_waiting.begin(); it != m_waiting.end(); ++it) if (it->sock == s) { m_waiting.erase(it); break; }
+            m_admitted.erase(std::remove_if(m_admitted.begin(), m_admitted.end(), [](const Admitted& a) { return !a.sock; }), m_admitted.end());
+            m_admitted.push_back(Admitted{QPointer<QTcpSocket>(s), *app});
             }
             if (buf->size() > hdrEnd + 4 + kMaxRequest) { *handled = true; sendError(s, 413, "Payload Too Large", "request too large", "invalid_request_error"); return; }
             if (buf->size() < hdrEnd + 4 + *contentLength) return;   // wait for the body
             *handled = true;
+            // the token is checked again once the body is in: one revoked or rotated while the body was
+            // on its way no longer counts (dropApp closes such connections too; this is the belt)
+            if (m_core->serverTokenApp(*bearer) != *app) { sendError(s, 401, "Unauthorized", "the token was revoked or replaced", "invalid_api_key"); return; }
             const std::string body = buf->substr(hdrEnd + 4, *contentLength);
             const std::string& method_ = *method; const std::string& path_ = *path;
             if (method_ == "GET" && (path_ == "/v1/models" || path_ == "/models")) {
@@ -255,7 +275,7 @@ void LocalServer::accept() {
                         sendError(sock, 502, "Bad Gateway", up.value("error", state), "upstream_error");
                     }
                 };
-                const json r = m_core->startChat("local endpoint", req, sink);
+                const json r = m_core->startChat(*app, req, sink);
                 if (!r.value("ok", false)) {
                     if (r.value("code", "") == "busy") sendError(s, 429, "Too Many Requests", r.value("error", "busy"), "rate_limit_error");
                     else sendError(s, 400, "Bad Request", r.value("error", "refused"), "invalid_request_error");

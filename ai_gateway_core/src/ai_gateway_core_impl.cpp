@@ -30,7 +30,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -44,7 +46,7 @@
 using json = nlohmann::json;
 
 namespace {
-const char* kVersion = "0.2.11";
+const char* kVersion = "0.2.12";
 
 long long nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -230,6 +232,57 @@ std::string anonymousError() {
     return nlohmann::json({{"ok", false}, {"error", "AI Gateway can't tell which app is calling: call it from your app's core or backend module, not from QML"}, {"code", "anonymous"}}).dump();
 }
 bool anonymousName(const std::string& n) { return n == "<host>" || n == "<unknown>"; }
+// The local endpoint for apps (ADR 0005): what the user's shared token counts as, and the bounds
+const char* const kSharedTokenApp = "local endpoint";
+constexpr size_t kMaxEndpointApps = 100;      // apps remembered (asked, allowed or denied)
+constexpr size_t kMaxEndpointPending = 20;    // waiting for the user's answer at once
+constexpr size_t kMinAppTokenChars = 32;
+constexpr size_t kMaxReasonChars = 200;
+// a module name that may hold an endpoint token: plain module-name characters, none of the gateway's own
+bool endpointAppNameOk(const std::string& n) {
+    if (n.empty() || n.size() > 64 || n == "ai_gateway" || n == "ai_gateway_backend" || n == "ai_gateway_core") return false;
+    for (unsigned char ch : n) if (!(std::isalnum(ch) || ch == '_' || ch == '-' || ch == '.')) return false;
+    return true;
+}
+// Constant-time equality: every byte of the expected token is looked at, whatever the other one is
+bool sameToken(const std::string& want, const std::string& got) {
+    if (want.empty()) return false;
+    unsigned char diff = want.size() == got.size() ? 0 : 1;
+    for (size_t i = 0; i < want.size(); i++) diff |= (unsigned char)(want[i] ^ (i < got.size() ? got[i] : 0));
+    return diff == 0;
+}
+// What an app says it wants the endpoint for, as the user will read it: valid UTF-8 only, no control
+// characters, no bidi overrides or invisible characters (they can make a reason read as something
+// else), whitespace collapsed, kMaxReasonChars characters at most
+std::string cleanReason(const std::string& in) {
+    std::string out; size_t chars = 0; bool space = false;
+    for (size_t i = 0; i < in.size() && chars < kMaxReasonChars;) {
+        const unsigned char b = (unsigned char)in[i];
+        size_t len = b < 0x80 ? 1 : (b >> 5) == 0x6 ? 2 : (b >> 4) == 0xE ? 3 : (b >> 3) == 0x1E ? 4 : 0;
+        if (len == 0 || i + len > in.size()) { i++; continue; }
+        uint32_t cp = len == 1 ? b : len == 2 ? (b & 0x1F) : len == 3 ? (b & 0x0F) : (b & 0x07);
+        bool ok = true;
+        for (size_t k = 1; k < len; k++) {
+            const unsigned char c = (unsigned char)in[i + k];
+            if ((c & 0xC0) != 0x80) { ok = false; break; }
+            cp = (cp << 6) | (c & 0x3F);
+        }
+        if (!ok) { i++; continue; }
+        const std::string raw = in.substr(i, len);
+        i += len;
+        // overlong forms, surrogates, beyond Unicode
+        if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) || (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) continue;
+        const bool ws = cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0xA0 || cp == 0x2028 || cp == 0x2029;
+        if (ws) { space = !out.empty(); continue; }
+        const bool hidden = cp < 0x20 || (cp >= 0x7F && cp <= 0x9F) || cp == 0x061C || cp == 0x180E || (cp >= 0x200B && cp <= 0x200F) ||
+                            (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2060 && cp <= 0x206F) || cp == 0xFEFF || (cp >= 0xFFF9 && cp <= 0xFFFB) ||
+                            (cp >= 0xE0000 && cp <= 0xE007F);
+        if (hidden) continue;
+        if (space) { out += ' '; chars++; space = false; if (chars >= kMaxReasonChars) break; }
+        out += raw; chars++;
+    }
+    return out;
+}
 // Where a session's history may start so that it fits: whole messages, oldest first. A cut is made only
 // before a message that isn't a tool result (a user turn or an answer), so an answer that called tools
 // keeps the results that follow it; and the newest exchange (from the last such message on) always stays:
@@ -464,6 +517,26 @@ void AiGatewayCoreImpl::load() {
     if (!sv.contains("enabled") || !sv["enabled"].is_boolean()) sv["enabled"] = false;
     if (!sv.contains("port") || !sv["port"].is_number_integer() || sv["port"].get<long long>() < 1024 || sv["port"].get<long long>() > 65535) sv["port"] = 11500;
     if (!sv.contains("token") || !sv["token"].is_string() || sv["token"].get<std::string>().size() < 16) sv["token"] = "aigw-" + randomHex(20);
+    {   // apps that asked for the local endpoint: {app: {state, token (approved only), reason, requestedAt, decidedAt}}
+        const json in = sv.contains("apps") && sv["apps"].is_object() ? sv["apps"] : json::object();
+        json clean = json::object();
+        for (auto it = in.begin(); it != in.end() && clean.size() < kMaxEndpointApps; ++it) {
+            const json& v = it.value();
+            if (!endpointAppNameOk(it.key()) || !v.is_object()) continue;
+            const std::string st = jstr(v, "state");
+            if (st != "pending" && st != "approved" && st != "denied") continue;
+            json e = {{"state", st}, {"reason", cleanReason(jstr(v, "reason"))},
+                      {"requestedAt", v.contains("requestedAt") && v["requestedAt"].is_number_integer() ? v["requestedAt"].get<long long>() : 0LL},
+                      {"decidedAt", v.contains("decidedAt") && v["decidedAt"].is_number_integer() ? v["decidedAt"].get<long long>() : 0LL}};
+            if (st == "approved") {
+                const std::string t = jstr(v, "token");
+                if (t.size() < kMinAppTokenChars || t.size() > 128 || !keyOk(t)) e["token"] = "aigw-app-" + randomHex(24);
+                else e["token"] = t;
+            }
+            clean[it.key()] = e;
+        }
+        sv["apps"] = clean;
+    }
     m_usage = m_dataDir.empty() ? json::object() : readJsonFile(m_dataDir + "/usage.json", json::object());
     if (!m_usage.is_object()) m_usage = json::object();
     if (!m_usage.contains("apps") || !m_usage["apps"].is_object()) m_usage["apps"] = json::object();
@@ -940,13 +1013,14 @@ json AiGatewayCoreImpl::startChat(const std::string& caller0, const json& req0, 
             // passed on
             "messages", "temperature", "top_p", "top_k", "max_tokens", "max_completion_tokens", "stop", "seed", "presence_penalty",
             "frequency_penalty", "logit_bias", "logprobs", "top_logprobs", "response_format", "tools", "tool_choice",
-            "parallel_tool_calls", "reasoning_effort", "functions", "function_call",
+            "parallel_tool_calls", "reasoning_effort", "functions", "function_call", "verbosity",
             // the gateway's own
             "model", "connector", "minPrivacy", "caller", "responseFormat", "stream",
             // set by the gateway; whatever the app sent is dropped
             "store", "metadata", "user", "stream_options", "n",
-            // a provider-side cache hint some clients send by default: harmless to drop, refusing it breaks them
-            "prompt_cache_key"};
+            // provider-side cache hints some clients send by default (pi, the OpenAI SDKs): harmless to drop,
+            // refusing them breaks those clients
+            "prompt_cache_key", "prompt_cache_retention"};
         std::vector<std::string> bad;
         for (auto it = req.begin(); it != req.end(); ++it) if (!known.count(it.key())) bad.push_back(it.key().substr(0, 64));
         if (!bad.empty()) {
@@ -1020,7 +1094,8 @@ json AiGatewayCoreImpl::startChat(const std::string& caller0, const json& req0, 
     // metadata, user) or hide the token count (stream_options): the gateway sets those itself.
     static const char* const kPassFields[] = {"messages", "temperature", "top_p", "top_k", "max_tokens", "max_completion_tokens", "stop", "seed",
                                               "presence_penalty", "frequency_penalty", "logit_bias", "logprobs", "top_logprobs", "response_format",
-                                              "tools", "tool_choice", "parallel_tool_calls", "reasoning_effort", "functions", "function_call"};
+                                              "tools", "tool_choice", "parallel_tool_calls", "reasoning_effort", "functions", "function_call",
+                                              "verbosity"};
     json body = json::object();
     for (const char* k : kPassFields) if (req.contains(k)) body[k] = req[k];
     // the user's own instructions (Settings: for everything, and for this app) go in after the app's own
@@ -1551,6 +1626,7 @@ std::string AiGatewayCoreImpl::settings() {
     if (!viewCaller()) return json({{"defaultModel", m_settings.value("defaultModel", json())}, {"minPrivacy", m_settings.value("minPrivacy", json())}}).dump();
     json s = m_settings;
     s["server"].erase("token");   // serverInfo() gives it to the view
+    s["server"].erase("apps");    // endpointApps() lists them, without their tokens
     return s.dump();
 }
 std::string AiGatewayCoreImpl::setSettings(std::string settingsJson) {
@@ -1622,13 +1698,31 @@ std::string AiGatewayCoreImpl::usage() {
     if (m_usage.contains("apps") && m_usage["apps"].is_object() && m_usage["apps"].contains(me)) apps[me] = m_usage["apps"][me];
     return json({{"apps", apps}}).dump();
 }
-bool AiGatewayCoreImpl::checkServerToken(const std::string& bearer) {
+// The app a local-endpoint token belongs to. Every token is compared, in constant time, whatever
+// matched before: how long the check takes says nothing about which token (or how much of one) is right.
+std::string AiGatewayCoreImpl::serverTokenApp(const std::string& bearer) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
-    const std::string t = jstr(m_settings["server"], "token");
-    if (t.empty() || bearer.size() != t.size()) return false;
-    unsigned char diff = 0;   // constant time
-    for (size_t i = 0; i < t.size(); i++) diff |= (unsigned char)(t[i] ^ bearer[i]);
-    return diff == 0;
+    if (bearer.empty() || bearer.size() > 256) return "";
+    const json& sv = m_settings["server"];
+    std::string found;
+    if (sameToken(jstr(sv, "token"), bearer)) found = kSharedTokenApp;
+    if (sv.contains("apps") && sv["apps"].is_object())
+        for (auto it = sv["apps"].begin(); it != sv["apps"].end(); ++it) {
+            const bool match = it.value().is_object() && jstr(it.value(), "state") == "approved" && sameToken(jstr(it.value(), "token"), bearer);
+            if (match && found.empty()) found = it.key();
+        }
+    if (!found.empty() && found != kSharedTokenApp) m_endpointLastUsed[found] = nowMs();
+    return found;
+}
+// Close what a token opened, once the token stopped working. m_server is created and deleted only on
+// the module thread, where this runs, so it stays valid without the lock; the sockets' disconnected
+// handlers (which cancel answers and take the lock) run with it released (S3).
+void AiGatewayCoreImpl::dropEndpointApp(const std::string& app) {
+    post([this, app] {
+        aigw::LocalServer* srv;
+        { std::lock_guard<std::recursive_mutex> lk(m_mtx); srv = m_server; }
+        if (srv) srv->dropApp(app);
+    });
 }
 // Runs on the module thread only (via post), the only thread that creates or deletes m_server.
 // serverInfo() reads m_server/m_serverError under m_mtx from the IPC thread, so every change to
@@ -1662,7 +1756,116 @@ std::string AiGatewayCoreImpl::rotateServerToken() {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     m_settings["server"]["token"] = "aigw-" + randomHex(20);
     saveSettings();
+    dropEndpointApp(kSharedTokenApp);
     return json({{"ok", true}, {"token", m_settings["server"]["token"]}}).dump();
+}
+
+// ── the local endpoint for apps (ADR 0005) ──────────────────────────────────────────────
+// An app's agent loop (an OpenAI client inside the app) asks for the endpoint with localEndpoint(reason).
+// The user decides in AI Gateway; an allowed app gets a token of its own, so its requests count as the app
+// (usage, caps, the user's instructions for it) and the user can take that one token away.
+std::string AiGatewayCoreImpl::localEndpoint(std::string reason) {
+    if (viewCaller()) return json({{"ok", false}, {"code", "not_an_app"}, {"error", "the AI Gateway app reads the endpoint with serverInfo()"}}).dump();
+    if (anonymousCaller()) return anonymousError();
+    const std::string app = appName("");
+    if (!endpointAppNameOk(app)) return json({{"ok", false}, {"code", "not_an_app"}, {"error", "this module name can't have the local endpoint"}}).dump();
+    const std::string why = cleanReason(reason);
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    json& sv = m_settings["server"];
+    if (!sv.contains("apps") || !sv["apps"].is_object()) sv["apps"] = json::object();
+    json& apps = sv["apps"];
+    if (!apps.contains(app)) {
+        size_t pending = 0;
+        for (const auto& v : apps) if (jstr(v, "state") == "pending") pending++;
+        if (pending >= kMaxEndpointPending || apps.size() >= kMaxEndpointApps)
+            return json({{"ok", false}, {"code", "busy"}, {"error", "too many apps are waiting for the user's answer - try again later"}}).dump();
+        apps[app] = {{"state", "pending"}, {"reason", why}, {"requestedAt", nowMs()}, {"decidedAt", 0}};
+        saveSettings();
+    }
+    json& e = apps[app];
+    const std::string state = jstr(e, "state");
+    if (state == "pending") {
+        // the user hasn't answered yet: the latest reason is the one shown
+        if (jstr(e, "reason") != why) e["reason"] = why;   // saved with the next change (no disk write per call)
+        return json({{"ok", false}, {"code", "needs_approval"}, {"error", "the user is asked in AI Gateway to allow " + app + " to use the local endpoint - call again later"}}).dump();
+    }
+    if (state != "approved") return json({{"ok", false}, {"code", "denied"}, {"error", "the user didn't allow " + app + " to use the local endpoint"}}).dump();
+    if (!sv.value("enabled", false)) return json({{"ok", false}, {"code", "endpoint_off"}, {"error", "the local endpoint is off - the user can turn it on in AI Gateway -> Settings -> Local endpoint"}}).dump();
+    if (!m_server) {
+        if (!m_serverError.empty()) return json({{"ok", false}, {"code", "endpoint_error"}, {"error", m_serverError}}).dump();
+        return json({{"ok", false}, {"code", "starting"}, {"error", "the local endpoint is starting - call again in a moment"}}).dump();
+    }
+    const int port = sv.value("port", 11500);
+    return json({{"ok", true}, {"url", "http://127.0.0.1:" + std::to_string(port) + "/v1"}, {"token", jstr(e, "token")}, {"app", app}}).dump();
+}
+std::string AiGatewayCoreImpl::endpointApps() {
+    if (!viewCaller()) return denied();
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    const json& sv = m_settings["server"];
+    json out = json::array();
+    if (sv.contains("apps") && sv["apps"].is_object())
+        for (auto it = sv["apps"].begin(); it != sv["apps"].end(); ++it) {
+            const auto lu = m_endpointLastUsed.find(it.key());
+            out.push_back({{"app", it.key()}, {"state", jstr(it.value(), "state")}, {"reason", jstr(it.value(), "reason")},
+                           {"requestedAt", it.value().value("requestedAt", 0LL)}, {"decidedAt", it.value().value("decidedAt", 0LL)},
+                           {"lastUsedAt", lu == m_endpointLastUsed.end() ? json(nullptr) : json(lu->second)}});
+        }
+    // waiting for the user first, then the newest request
+    std::stable_sort(out.begin(), out.end(), [](const json& a, const json& b) {
+        const bool pa = a["state"] == "pending", pb = b["state"] == "pending";
+        if (pa != pb) return pa;
+        return a["requestedAt"].get<long long>() > b["requestedAt"].get<long long>();
+    });
+    return json({{"ok", true}, {"apps", out}}).dump();
+}
+std::string AiGatewayCoreImpl::decideEndpointApp(std::string app, std::string decision) {
+    if (!viewCaller()) return denied();
+    if (decision != "allow" && decision != "deny") return json({{"ok", false}, {"error", "decision must be allow or deny"}}).dump();
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    json& sv = m_settings["server"];
+    if (!sv.contains("apps") || !sv["apps"].is_object() || !sv["apps"].contains(app)) return json({{"ok", false}, {"error", "no such app"}}).dump();
+    json& e = sv["apps"][app];
+    e["decidedAt"] = nowMs();
+    bool started = false;
+    if (decision == "allow") {
+        if (jstr(e, "state") != "approved" || jstr(e, "token").size() < kMinAppTokenChars) e["token"] = "aigw-app-" + randomHex(24);
+        e["state"] = "approved";
+        // the user allowed an app to use the endpoint: it runs (documented in the README / ADR 0005)
+        if (!sv.value("enabled", false)) { sv["enabled"] = true; started = true; }
+    } else {
+        e["state"] = "denied";
+        e.erase("token");
+    }
+    saveSettings();
+    if (started) post([this] { applyServer(); });
+    if (decision == "deny") dropEndpointApp(app);
+    return json({{"ok", true}, {"endpointTurnedOn", started}}).dump();
+}
+std::string AiGatewayCoreImpl::revokeEndpointApp(std::string app) {
+    if (!viewCaller()) return denied();
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    json& sv = m_settings["server"];
+    if (!sv.contains("apps") || !sv["apps"].is_object() || !sv["apps"].contains(app)) return json({{"ok", false}, {"error", "no such app"}}).dump();
+    sv["apps"].erase(app);
+    m_endpointLastUsed.erase(app);
+    saveSettings();
+    dropEndpointApp(app);
+    return json({{"ok", true}}).dump();
+}
+std::string AiGatewayCoreImpl::rotateAppToken(std::string app) {
+    const bool view = viewCaller();
+    if (!view && anonymousCaller()) return anonymousError();
+    const std::string target = view ? app : appName("");
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    json& sv = m_settings["server"];
+    if (!sv.contains("apps") || !sv["apps"].is_object() || !sv["apps"].contains(target) || jstr(sv["apps"][target], "state") != "approved")
+        return json({{"ok", false}, {"code", "not_approved"}, {"error", "the app isn't allowed to use the local endpoint (localEndpoint asks the user)"}}).dump();
+    json& e = sv["apps"][target];
+    e["token"] = "aigw-app-" + randomHex(24);
+    saveSettings();
+    dropEndpointApp(target);
+    if (view) return json({{"ok", true}}).dump();
+    return json({{"ok", true}, {"token", e["token"]}}).dump();
 }
 
 // ── connector modules (ai-connector/1) ─────────────────────────────────────────────────────
@@ -2021,6 +2224,8 @@ struct AigwTest {
     static bool serverRunning(AiGatewayCoreImpl& c);
     static size_t historyStart(const nlohmann::json& h, size_t budget, size_t maxMsgs);
     static size_t historyKeep(const nlohmann::json& h, size_t budget, size_t maxMsgs);
+    static size_t running(AiGatewayCoreImpl& c, const std::string& app);
+    static std::string lastJobState(AiGatewayCoreImpl& c, const std::string& app);
 };
 size_t AigwTest::finished(AiGatewayCoreImpl& c, const std::string& app) {
     std::lock_guard<std::recursive_mutex> lk(c.m_mtx);
@@ -2033,6 +2238,18 @@ size_t AigwTest::finishedBytes(AiGatewayCoreImpl& c) {
     size_t n = 0;
     for (const auto& kv : c.m_jobs) if (kv.second->state != "running") n += kv.second->text.size();
     return n;
+}
+size_t AigwTest::running(AiGatewayCoreImpl& c, const std::string& app) {
+    std::lock_guard<std::recursive_mutex> lk(c.m_mtx);
+    size_t n = 0;
+    for (const auto& kv : c.m_jobs) if (kv.second->state == "running" && kv.second->caller == app) n++;
+    return n;
+}
+std::string AigwTest::lastJobState(AiGatewayCoreImpl& c, const std::string& app) {
+    std::lock_guard<std::recursive_mutex> lk(c.m_mtx);
+    long long at = -1; std::string st;
+    for (const auto& kv : c.m_jobs) if (kv.second->caller == app && kv.second->startedMs >= at) { at = kv.second->startedMs; st = kv.second->state; }
+    return st;
 }
 bool AigwTest::has(AiGatewayCoreImpl& c, const std::string& id) { std::lock_guard<std::recursive_mutex> lk(c.m_mtx); return c.m_jobs.count(id) > 0; }
 // a finished job of `app` holding `bytes` of answer, finished `agoMs` ago; trims as a real finish does
