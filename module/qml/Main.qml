@@ -464,6 +464,7 @@ Item {
                 // provider + api: the provider-neutral contract (docs/ai-session-contract.md): the app calls
                 // these core methods on the module named here, whoever provides ai.session
                 finishIntent(true, { sessionId: v.sessionId, model: v.model || "", connector: v.connectorName || "", privacy: v.privacy || "",
+                                     modelName: v.modelName || v.model || "", connectorName: v.connectorName || "",
                                      provider: "ai_gateway_core", api: "ai-session/1" }, "")
                 refresh()
             })

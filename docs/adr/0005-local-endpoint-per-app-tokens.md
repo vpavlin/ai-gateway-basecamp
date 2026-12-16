@@ -70,12 +70,13 @@ can't read it (`serverInfo()` answers the AI Gateway app only), and it shouldn't
   refused (`too_many_apps`): revoke one first.
 - **Stale approvals.** An approval unused for 90 days (since its last request, or since it was allowed)
   lapses: its token stops working, its connections close, and the app is asked again. `lastUsedAt` is
-  saved at most hourly. At a start, the gateway asks Basecamp's `package_manager` for the installed
-  packages (`getInstalledPackages`); an allowed app missing from that list goes back to pending with its
-  token deleted, and the user is asked again once the app asks again, so a package installed later under
-  the same name doesn't inherit the approval. The list is believed only if it holds the gateway itself;
-  where `package_manager` doesn't answer (logosctl, another host), only the 90-day rule applies. The same
-  list gives the package's display name, shown next to the module name (never one that reads as AI Gateway).
+  saved at most hourly. This is the only way an approval of an uninstalled app ends. 0.2.12-0.2.13 also asked
+  Basecamp's `package_manager` for the installed packages at a start (to re-ask an allowed app that was
+  gone, and for display names). Basecamp lets only its own modules call `package_manager` /
+  `package_downloader`, whatever the access-policy mode (`registerRestriction` in logos-basecamp
+  `app/main.cpp`), so the call was always refused and only logged "access policy denies". 0.2.14
+  removed it. A package installed later under the same name inherits an approval younger than 90 days;
+  the user sees it under Settings > Apps using the endpoint and can revoke it.
 - **Bodies on their way.** A connection that passed the checks but whose body hasn't arrived holds a place:
   at most 8 per token's app (or the shared token), and at most 64 MB of announced bodies (`Content-Length`)
   across all of them. More get 429. A place is given back when the body is in or the connection goes.

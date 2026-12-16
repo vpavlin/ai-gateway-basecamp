@@ -117,8 +117,6 @@ private:
     void dropEndpointApp(const std::string& app);
     // m_mtx held: drop approvals unused for 90 days (their tokens stop, connections close)
     void expireEndpointApps();
-    // ask package_manager which modules are installed (display names; at a start, re-ask absent allowed apps)
-    void checkInstalledApps(bool atStart);
     void cancelJob(const std::string& id);
     void setupDataDir();
     void load();
@@ -177,9 +175,6 @@ private:
     std::map<std::string, long long> m_endpointLastUsed;   // app -> last request on the local endpoint (saved hourly as lastUsedAt)
     std::set<std::string> m_endpointRefused;   // apps refused this run because too many were asking (bounded)
     long long m_endpointRefusedCount = 0;      // localEndpoint calls refused for that, this run
-    std::map<std::string, std::string> m_appDisplayNames;   // module -> its package's display name (package_manager)
-    bool m_installedChecking = false;
-    long long m_installedCheckAt = 0;
     std::string m_dataError;   // why there is no data directory (nothing is read or saved then)
     // connector modules' clients, one per module; members (not statics) so they go with this object (AG-R3-8)
     std::map<std::string, std::unique_ptr<logos::LpClient>> m_clients;

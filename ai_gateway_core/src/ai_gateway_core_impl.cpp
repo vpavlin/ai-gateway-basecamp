@@ -46,7 +46,7 @@
 using json = nlohmann::json;
 
 namespace {
-const char* kVersion = "0.2.13";
+const char* kVersion = "0.2.14";
 
 long long nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -244,11 +244,6 @@ constexpr size_t kMaxReasonChars = 200;
 constexpr long long kEndpointExpiryMs = 90LL * 24 * 3600 * 1000;   // an allowed app unused this long asks again
 constexpr long long kLastUsedSaveMs = 3600LL * 1000;               // lastUsedAt is saved at most hourly per app
 constexpr size_t kMaxRefusedTracked = 1000;
-#ifdef AIGW_TESTING
-constexpr int kInstalledCheckDelayMs = 100;
-#else
-constexpr int kInstalledCheckDelayMs = 5000;   // after package_manager was set up by the host
-#endif
 // lowercased, without - _ . and spaces: "AI_Gateway.core" and "ai-gateway" read as the gateway itself
 bool looksLikeGateway(const std::string& n) {
     std::string k;
@@ -396,6 +391,7 @@ bool atPresetOrigin(const std::string& presetUrl, const std::string& url) {
 
 struct AiGatewayCoreImpl::Job {
     std::string id, caller, kind, connector, model, upstreamModel, privacy, state = "running", text, error;
+    std::string modelName, connectorName;   // for display, as the models list shows them (0.2.14)
     // where the answer is asked, fixed when the job is routed: an edit of the connector meanwhile can't
     // send a request routed for one tier to another host (AG-R3-11)
     std::string baseUrl, apiKey;
@@ -424,6 +420,16 @@ struct AiGatewayCoreImpl::Job {
     std::string finishReason;   // the provider's own (stop, length, tool_calls, ...), passed on as is (AG-R4-M2)
     size_t keptBytes = 0;       // what a finished job holds in memory (counted once, at the first trim after it ends)
 };
+namespace {
+// What an app shows next to an answer (0.2.14, optional in ai-session/1): the model's and the connector's
+// display names, and for a market such as Routstr the node that answered, once known.
+template <class J> void addDisplay(nlohmann::json& o, const J& j) {
+    o["modelName"] = j.modelName.empty() ? j.model : j.modelName;
+    o["connectorName"] = j.connectorName.empty() ? j.connector : j.connectorName;
+    if (j.result.is_object() && j.result.contains("node") && j.result["node"].is_string() && !j.result["node"].template get<std::string>().empty())
+        o["node"] = j.result["node"];
+}
+}  // namespace
 // A conversation the gateway keeps (ADR 0002): the app sends only what is new each turn.
 // In memory only: a restart ends every session (the app opens a new one).
 struct AiGatewayCoreImpl::Session {
@@ -587,8 +593,9 @@ void AiGatewayCoreImpl::onContextReady() {
     post([this] { applyServer(); refreshAll(); });
     // connector modules: after a moment (the host refuses calls from inside this hook), then every 30 s
     QTimer::singleShot(1500, m_anchor, [this] { probeModules(); });
-    // which modules are installed: an allowed app that isn't any more is asked about again (ADR 0005)
-    QTimer::singleShot(kInstalledCheckDelayMs, m_anchor, [this] { checkInstalledApps(true); });
+    // No check of which modules are installed: Basecamp lets only its own modules ask package_manager
+    // (registerRestriction, whatever the access-policy mode), so an uninstalled app's approval ends by
+    // the 90-day unused expiry instead (ADR 0005, 0.2.14).
     auto* t = new QTimer(m_anchor);
     QObject::connect(t, &QTimer::timeout, m_anchor, [this] { probeModules(false); });
     t->start(kModuleWaitProbeMs);   // fast while a connector waits for something; probeModules() slows ready ones down
@@ -1118,6 +1125,7 @@ json AiGatewayCoreImpl::startChat(const std::string& caller0, const json& req0, 
     auto j = std::make_shared<Job>();
     j->id = newId("job-"); j->watch = "w-" + randomHex(8); j->kind = "chat"; j->caller = caller; j->connector = jstr(pick, "connector"); j->model = jstr(pick, "id");
     j->upstreamModel = jstr(pick, "model"); j->privacy = jstr(pick, "privacy"); j->startedMs = nowMs(); j->sink = sink;
+    j->modelName = jstr(pick, "name", jstr(pick, "model")); j->connectorName = jstr(c, "name", j->connector);
     j->viaModule = isModuleConnector(j->connector) || jstr(c, "preset") == "module";
     j->baseUrl = trimSlash(jstr(c, "baseUrl")); j->apiKey = jstr(c, "apiKey");
     // what goes upstream: only fields known to be about the answer itself (AG-R3-4). Anything else an
@@ -1167,7 +1175,8 @@ json AiGatewayCoreImpl::startChat(const std::string& caller0, const json& req0, 
     saveUsage();
     post([this, j, body] { runChat(j, body); });
     trimJobs();
-    return json({{"ok", true}, {"jobId", j->id}, {"watchId", j->watch}, {"model", j->model}, {"connector", j->connector}, {"connectorName", jstr(c, "name")}, {"privacy", j->privacy}});
+    return json({{"ok", true}, {"jobId", j->id}, {"watchId", j->watch}, {"model", j->model}, {"modelName", j->modelName}, {"connector", j->connector},
+                 {"connectorName", j->connectorName}, {"privacy", j->privacy}});
 }
 void AiGatewayCoreImpl::runChat(std::shared_ptr<Job> j, json body) {
     json c;
@@ -1489,7 +1498,9 @@ std::string AiGatewayCoreImpl::openSession(std::string caller, std::string sessi
     if (se->document.size() > 1000000 || se->system.size() > 100000) return json({{"ok", false}, {"error", "the document (1 MB) or system prompt (100 KB) is too long"}}).dump();
     se->createdMs = se->lastUsedMs = nowMs();
     m_sessions[se->id] = se;
-    return json({{"ok", true}, {"sessionId", se->id}, {"model", se->model}, {"privacy", jstr(pick, "privacy")}, {"connectorName", jstr(connectorById(jstr(pick, "connector")), "name")}}).dump();
+    const json pc = connectorById(jstr(pick, "connector"));
+    return json({{"ok", true}, {"sessionId", se->id}, {"model", se->model}, {"modelName", jstr(pick, "name", jstr(pick, "model"))}, {"privacy", jstr(pick, "privacy")},
+                 {"connector", jstr(pick, "connector")}, {"connectorName", jstr(pc, "name", jstr(pick, "connector"))}}).dump();
 }
 std::string AiGatewayCoreImpl::sessionChat(std::string sessionId, std::string turnJson) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
@@ -1606,6 +1617,7 @@ std::string AiGatewayCoreImpl::job(std::string jobId) {
     const auto& j = it->second;
     json o = {{"ok", true}, {"id", j->id}, {"kind", j->kind}, {"state", j->state}, {"text", j->text}, {"model", j->model}, {"connector", j->connector},
               {"privacy", j->privacy}, {"caller", j->caller}, {"error", j->error}, {"startedAt", j->startedMs}};
+    addDisplay(o, *j);
     if (!j->usage.is_null()) o["usage"] = j->usage;
     if (!j->message.is_null()) o["message"] = j->message;
     if (!j->result.is_null()) o["result"] = j->result;
@@ -1625,6 +1637,7 @@ std::string AiGatewayCoreImpl::jobDelta(std::string jobId, std::string sinceChar
     while (since > 0 && since < j->text.size() && (static_cast<unsigned char>(j->text[since]) & 0xC0) == 0x80) since--;
     json o = {{"ok", true}, {"id", j->id}, {"state", j->state}, {"done", j->state != "running"}, {"offset", since},
               {"delta", j->text.substr(since)}, {"length", j->text.size()}, {"model", j->model}, {"connector", j->connector}, {"privacy", j->privacy}};
+    addDisplay(o, *j);
     if (!j->error.empty()) o["error"] = j->error;
     if (!j->usage.is_null()) o["usage"] = j->usage;
     if (!j->stats.is_null()) o["stats"] = j->stats;
@@ -1770,67 +1783,6 @@ void AiGatewayCoreImpl::expireEndpointApps() {
     for (const auto& app : gone) { sv["apps"].erase(app); m_endpointLastUsed.erase(app); dropEndpointApp(app); }
     saveSettings();
 }
-// Which modules are installed, from Basecamp's package_manager, asked once a start (and again, at most
-// every 30 s, when a new app asks): the package's display name is shown next to the module name, and,
-// at a start, an allowed app that isn't installed any more goes back to pending with its token gone, so a
-// package that later takes its name is asked about afresh. When package_manager doesn't answer (logosctl,
-// an older host) or its list doesn't hold this gateway itself, nothing changes: the 90-day expiry remains.
-void AiGatewayCoreImpl::checkInstalledApps(bool atStart) {
-    logos::LpClient* c = nullptr;
-    {
-        std::lock_guard<std::recursive_mutex> lk(m_mtx);
-        const long long now = nowMs();
-        if (m_installedChecking || (!atStart && now - m_installedCheckAt < 30000)) return;
-        m_installedChecking = true;
-        m_installedCheckAt = now;
-        auto& slot = m_clients["package_manager"];
-        if (!slot) slot = std::make_unique<logos::LpClient>("package_manager", moduleName().empty() ? std::string("ai_gateway_core") : moduleName());
-        c = slot.get();
-    }
-    if (!m_anchor) ensureNet();
-    QPointer<QObject> alive(m_anchor);
-    auto done = [this, alive, atStart](json v) {
-        if (!alive) return;
-        std::lock_guard<std::recursive_mutex> lk(m_mtx);
-        m_installedChecking = false;
-        if (v.is_string() && v.get<std::string>().size() < (8u << 20)) { try { v = json::parse(v.get<std::string>()); } catch (...) { v = json(); } }
-        if (!v.is_array() || v.size() > 10000) { fprintf(stderr, "[aigw] package_manager gave no list of installed modules: approvals expire after 90 days unused\n"); return; }
-        std::set<std::string> installed;
-        std::map<std::string, std::string> names;
-        for (const auto& row : v) {
-            if (!row.is_object()) continue;
-            const std::string n = jstr(row, "name"), mn = jstr(row, "moduleName");
-            if (!n.empty()) installed.insert(n);
-            if (!mn.empty()) installed.insert(mn);
-            // a display name that reads as the gateway itself is not shown (anyone may pick any display name)
-            const std::string dn = capText(jstr(row, "displayName"), 64);
-            if (!dn.empty() && !looksLikeGateway(dn) && cleanReason(dn) == dn) { if (!n.empty()) names[n] = dn; if (!mn.empty()) names[mn] = dn; }
-        }
-        const std::string me = moduleName().empty() ? std::string("ai_gateway_core") : moduleName();
-        if (!installed.count(me)) { fprintf(stderr, "[aigw] package_manager's list doesn't hold %s: not used\n", me.c_str()); return; }
-        m_appDisplayNames = names;
-        if (!atStart) return;
-        json& sv = m_settings["server"];
-        if (!sv.contains("apps") || !sv["apps"].is_object()) return;
-        std::vector<std::string> gone;
-        for (auto it = sv["apps"].begin(); it != sv["apps"].end(); ++it)
-            if (jstr(it.value(), "state") == "approved" && !installed.count(it.key())) gone.push_back(it.key());
-        for (const auto& app : gone) {
-            json& e = sv["apps"][app];
-            e["state"] = "pending";
-            e.erase("token");
-            e["requestedAt"] = 0;   // asked about again once the app asks again
-            e["decidedAt"] = 0;
-            e["reask"] = "not_installed";
-            e.erase("lastUsedAt");
-            m_endpointLastUsed.erase(app);
-            dropEndpointApp(app);
-        }
-        if (!gone.empty()) saveSettings();
-    };
-    try { c->invokeAsync("getInstalledPackages", json::array(), done, kModuleCallMs); }
-    catch (...) { std::lock_guard<std::recursive_mutex> lk(m_mtx); m_installedChecking = false; }
-}
 // Close what a token opened, once the token stopped working. m_server is created and deleted only on
 // the module thread, where this runs, so it stays valid without the lock; the sockets' disconnected
 // handlers (which cancel answers and take the lock) run with it released (S3).
@@ -1907,7 +1859,6 @@ std::string AiGatewayCoreImpl::localEndpoint(std::string reason) {
         else apps[app] = {{"state", "pending"}, {"reason", why}, {"requestedAt", nowMs()}, {"decidedAt", 0}};
         m_endpointRefused.erase(app);
         saveSettings();
-        post([this] { checkInstalledApps(false); });   // its package's display name, for the user
     }
     json& e = apps[app];
     const std::string state = jstr(e, "state");
@@ -1943,8 +1894,6 @@ std::string AiGatewayCoreImpl::endpointApps() {
             json row = {{"app", it.key()}, {"state", jstr(v, "state")}, {"reason", jstr(v, "reason")},
                         {"requestedAt", jll(v, "requestedAt")}, {"decidedAt", jll(v, "decidedAt")},
                         {"lastUsedAt", last > 0 ? json(last) : json(nullptr)}, {"asking", askingNow(v)}};
-            const auto dn = m_appDisplayNames.find(it.key());
-            if (dn != m_appDisplayNames.end() && dn->second != it.key()) row["displayName"] = dn->second;
             if (!jstr(v, "reask").empty()) row["reask"] = jstr(v, "reask");
             if (askingNow(v) && (next.is_null() || row["requestedAt"].get<long long>() < next["requestedAt"].get<long long>())) next = row;
             out.push_back(row);

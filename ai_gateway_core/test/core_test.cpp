@@ -239,6 +239,20 @@ int main(int argc, char** argv) {
         CHECK(t7.rfind("roles=system,user ", 0) == 0, "resetHistory starts the history over: " + t7);
         CHECK(J(core.sessionChat(sid, R"({"message":"x","historyChars":-1})")).value("ok", true) == false, "historyChars is checked");
         CHECK(J(core.sessions())[0].value("sentChars", 0) > 0, "sessions() shows what a session has sent");
+        {   // display names for the app (0.2.14): the model's and the connector's, as the models list shows them
+            json mrow; for (auto& m : J(core.models())) if (m.value("id", "") == "venice/echo") mrow = m;
+            json vc; for (auto& c : J(core.connectors())) if (c.value("id", "") == "venice") vc = c;
+            CHECK(so.value("modelName", "") == mrow.value("name", "x") && so.value("connectorName", "") == vc.value("name", "y") && so.value("connector", "") == "venice",
+                  "0.2.14: openSession names the model and the connector for display: " + so.dump());
+            json r = J(core.sessionChat(sid, R"({"message":"names"})"));
+            const std::string id = r.value("jobId", "");
+            CHECK(r.value("modelName", "") == mrow.value("name", "x") && r.value("connectorName", "") == vc.value("name", "y"), "0.2.14: sessionChat names them too: " + r.dump());
+            waitUntil([&] { return J(core.job(id)).value("state", "") != "running"; }, 8000);
+            json jj = J(core.job(id)), jd = J(core.jobDelta(id, "0"));
+            CHECK(jj.value("modelName", "") == mrow.value("name", "x") && jj.value("connectorName", "") == vc.value("name", "y") && !jj.contains("node") && jj.value("model", "") == "venice/echo",
+                  "0.2.14: job() names them (no node for a plain connector); model/connector ids unchanged: " + jj.dump());
+            CHECK(jd.value("modelName", "") == jj.value("modelName", "") && jd.value("connectorName", "") == jj.value("connectorName", ""), "0.2.14: jobDelta() names them too");
+        }
         CHECK(J(core.closeSession(sid)).value("ok", false) && J(core.sessionChat(sid, R"({"message":"x"})")).value("code", "") == "no_session", "a closed session refuses turns");
         CHECK(J(core.sessions()).empty(), "and is gone from the list");
         json s2 = J(core.openSession("other", R"({"title":"T2","model":"venice/echo"})"));
@@ -399,6 +413,12 @@ int main(int argc, char** argv) {
         CHECK(waitUntil([&] { return J(core.job(rj)).value("state", "") != "running"; }, 5000) && J(core.job(rj)).value("text", "") == "sealed: paid in sats", "routstr_core: chat routed to it: " + J(core.job(rj)).dump() + c5.dump());
         CHECK(rm.contains("via") && rm["via"].size() == 2 && rm["via"][0] == "Node A", "routstr_core: the nodes offering a model are listed: " + rm.dump());
         CHECK(J(core.job(rj)).contains("result") && J(core.job(rj))["result"].value("node", "") == "Node A", "routstr_core: the node that answered is passed on: " + J(core.job(rj)).dump());
+        {
+            json jr = J(core.job(rj));
+            CHECK(jr.value("node", "") == "Node A" && jr.value("connectorName", "") == "Routstr (test)" && !jr.value("modelName", "").empty() && jr.value("modelName", "") == rm.value("name", "x"),
+                  "0.2.14: job() names the model, the connector and the node that answered: " + jr.dump());
+            CHECK(c5.value("modelName", "") == rm.value("name", "x") && c5.value("connectorName", "") == "Routstr (test)", "0.2.14: the start answer names them: " + c5.dump());
+        }
         CHECK(!J(core.chat("tester", R"({"model":"routstr_core/qwen/x","minPrivacy":"tee","messages":[{"role":"user","content":"x"}]})")).value("ok", true), "routstr_core: not used when an app asks for more privacy");
         rs.installed = false;
         core.refreshModels();
@@ -566,7 +586,7 @@ int main(int argc, char** argv) {
         pump(300);
         // AG-R2-8: an app doesn't learn where the keys are
         as(logos::CallerKind::Module, "some_app");
-        CHECK(!J(core.about()).contains("dataDir") && J(core.about()).value("version", "") == "0.2.13", "AG-R2-8: about() gives an app the version, not the data directory");
+        CHECK(!J(core.about()).contains("dataDir") && J(core.about()).value("version", "") == "0.2.14", "AG-R2-8: about() gives an app the version, not the data directory");
         view();
         CHECK(J(core.about()).contains("dataDir"), "the view still sees it");
     }
@@ -1419,40 +1439,20 @@ int main(int argc, char** argv) {
             CHECK(code(post(te2, "after")) == "200", "6: and the app is served again");
             core.revokeEndpointApp("legit_app");
 
-            // at a start: an allowed app that isn't installed any more goes back to pending (token gone);
-            // display names from package_manager; no list, or a list without the gateway: nothing changes
+            // package_manager is never asked (Basecamp refuses it to third-party modules): an allowed app
+            // stays allowed across a start, even when it is gone; the 90-day unused expiry ends it (0.2.14)
             core.setSettings(R"({"server":{"enabled":false}})");
             waitUntil([&] { return !J(core.serverInfo()).value("running", true); }, 3000);
             {
-                AiGatewayCoreImpl again;   // package_manager doesn't answer
+                AiGatewayCoreImpl again;
+                again.modules().installed = json::array({json({{"name", "ai_gateway_core"}}), json({{"name", "app_b"}, {"displayName", "App Bee"}})});
+                again.modules().asked.clear();
                 again.fakeStart(); pump(400);
                 std::string st; for (auto& e : listOf(again)) if (e.value("app", "") == "evil_app") st = e.value("state", "");
-                CHECK(st == "approved", "installed: package_manager doesn't answer: approvals stay (the 90-day expiry remains)");
-            }
-            {
-                AiGatewayCoreImpl again;
-                again.modules().installed = json::array({json({{"name", "app_b"}})});   // a list without the gateway itself isn't believed
-                again.fakeStart(); pump(400);
-                std::string st; for (auto& e : listOf(again)) if (e.value("app", "") == "evil_app") st = e.value("state", "");
-                CHECK(st == "approved", "installed: a list that doesn't hold the gateway itself is not used");
-            }
-            {
-                AiGatewayCoreImpl again;
-                again.modules().installed = json::array({json({{"name", "ai_gateway_core"}, {"version", "0.2.13"}}), json({{"name", "app_b"}, {"displayName", "App Bee"}}),
-                                                         json({{"name", "denied_app"}, {"displayName", "AI  Gateway"}})});
-                again.fakeStart(); pump(400);
-                json ag = J(again.endpointApps());
-                json ev, ab, da; for (auto& e : ag["apps"]) { if (e.value("app", "") == "evil_app") ev = e; if (e.value("app", "") == "app_b") ab = e; if (e.value("app", "") == "denied_app") da = e; }
-                CHECK(ev.value("state", "") == "pending" && !ev.value("asking", true) && ev.value("reask", "") == "not_installed", "installed: an allowed app absent at a start is pending again: " + ev.dump());
-                CHECK(sh("grep -c '" + te2 + "' '" + data + "/settings.json'").substr(0, 1) == "0", "installed: its old token is gone");
-                CHECK(ag["next"].is_null(), "installed: no banner until the app asks again");
-                CHECK(ab.value("state", "") == "approved" && ab.value("displayName", "") == "App Bee", "installed: an installed app stays allowed; its package's display name is shown");
-                CHECK(!da.contains("displayName"), "installed: a display name that reads as AI Gateway isn't shown");
-                as(logos::CallerKind::Module, "evil_app");
-                CHECK(J(again.localEndpoint("back again")).value("code", "") == "needs_approval", "installed: the app asks again");
-                view();
-                json ag2 = J(again.endpointApps());
-                CHECK(ag2["next"].is_object() && ag2["next"].value("app", "") == "evil_app" && ag2["next"].value("reason", "") == "back again", "installed: now the user is asked: " + ag2["next"].dump());
+                CHECK(st == "approved", "installed: no installed-module check: an allowed app stays allowed across a start");
+                bool askedPm = false; for (const auto& n : again.modules().asked) if (n == "package_manager") askedPm = true;
+                CHECK(!askedPm, "installed: package_manager is never asked");
+                for (auto& e : listOf(again)) if (e.value("app", "") == "app_b") CHECK(!e.contains("displayName"), "installed: no display names from package_manager");
             }
             {
                 AiGatewayCoreImpl again;   // aged approvals are dropped when settings are read

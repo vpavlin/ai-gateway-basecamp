@@ -11,17 +11,27 @@ follow-up requests bound to an earlier one, so a chat can't send one intent per 
    - `provider`: the name of the **core module** that serves the turns, e.g. `"ai_gateway_core"`;
    - `api`: `"ai-session/1"` (this document; a caller refuses an api it doesn't know);
    - `model`, `connector`, `privacy`: for display.
+   - optional, since AI Gateway 0.2.14: `modelName`, `connectorName` (display names, as the provider's own
+     UI shows them).
 2. **Turns, core to core, on the module named in `provider`** (each returns a JSON string):
 
    | Method | Arguments | Answer |
    |---|---|---|
-   | `sessionChat(sessionId, turnJson)` | turn: `{message \| messages, context?, document?, responseFormat?, tools?, toolChoice?, historyChars?, resetHistory?, temperature?, maxTokens?}` | `{ok, jobId, watchId, model, privacy}` or `{ok:false, error, code?: busy \| no_session \| unsupported}` |
-   | `job(jobId)` | — | `{ok, state: running \| done \| error \| cancelled, text, message?, model, connector, privacy, usage?, stats?, error?}` |
+   | `sessionChat(sessionId, turnJson)` | turn: `{message \| messages, context?, document?, responseFormat?, tools?, toolChoice?, historyChars?, resetHistory?, temperature?, maxTokens?}` | `{ok, jobId, watchId, model, privacy, modelName?, connectorName?}` or `{ok:false, error, code?: busy \| no_session \| unsupported}` |
+   | `job(jobId)` | — | `{ok, state: running \| done \| error \| cancelled, text, message?, model, connector, privacy, modelName?, connectorName?, node?, usage?, stats?, error?}` |
    | `jobDelta(jobId, since)` | `since`: the previous answer's `length` (UTF-8 bytes), `"0"` first | `{ok, state, done, offset, delta, length, …}` |
    | `cancel(jobId)` | — | `{ok}` |
    | `closeSession(sessionId)` | — | `{ok}` |
 
    - `jobDelta` is optional for providers: a caller falls back to `job()` when it is missing.
+   - **Display names (optional, since AI Gateway 0.2.14).** `model` and `connector` are ids (e.g.
+     `routstr_core/claude-haiku-5.5`, `routstr_core`); show the names instead when they are there:
+     - `modelName`: the model as the provider's UI lists it;
+     - `connectorName`: the connector (e.g. `Routstr`, `Venice`, `Ollama`);
+     - `node`: for a market with several nodes (Routstr), the node that answered, once the job is done.
+
+     Suggested label: `modelName · (node || connectorName) · privacy`, falling back to the ids when a field
+     is missing (older providers). `jobDelta` carries `modelName`/`connectorName` too.
    - `no_session` means ask `ai.session` again.
 3. **Privacy:**
    - the provider enforces the privacy floor it was given and shows the user what the session sends;
