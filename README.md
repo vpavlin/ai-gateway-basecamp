@@ -9,7 +9,7 @@ labelled.
 - **`ai_gateway`** (view): chat, connector onboarding, settings, and the **`ai.ask` / `ai.chat`
   intents** other apps call.
 
-Status: **core 0.2.13, view 0.4.8**. Remote providers are hidden until the user acknowledges a warning (ADR 0003 covers the security review). Source: https://github.com/vpavlin/ai-gateway-basecamp. Issues: https://github.com/vpavlin/ai-gateway-basecamp/issues
+Status: **core 0.2.14, view 0.4.9**, published in vpavlin's Logos Modules catalog for Linux x86_64, Linux arm64 and macOS (Apple Silicon). Remote providers are hidden until the user acknowledges a warning (ADR 0003 covers the security review). Source: https://github.com/vpavlin/ai-gateway-basecamp. Issues: https://github.com/vpavlin/ai-gateway-basecamp/issues
 Design: `docs/adr/0001-architecture.md`;
 research: `docs/research-providers.md`, `docs/research-private-relay.md`; open questions:
 `QUESTIONS.md`.
@@ -24,6 +24,7 @@ research: `docs/research-providers.md`, `docs/research-private-relay.md`; open q
 | Nillion nilAI | api.nilai.nillion.network | TEE |
 | Morpheus | api.mor.org | Standard |
 | AkashML | api.akashml.com | Standard |
+| Routstr | the Routstr node market, over Tor, paid with Cashu e-cash ([routstr-basecamp](https://github.com/vpavlin/routstr-basecamp), an optional connector module) | Standard |
 | Custom | any OpenAI-compatible URL | the user declares it |
 
 **Local first.** "Add a connector" shows the runtimes on this computer. The remote providers (Venice, NEAR
@@ -216,3 +217,8 @@ scripts/test.sh                                   # core vs a fake provider + th
   - the Basecamp GUI with Venice, and Fileverse's ai.ask / ai.session integration in Basecamp 0.3.2.
 - linux-arm64 and darwin-arm64 are built by GitHub Actions (tags `arm64-*`, `darwin-*`) and merged into one
   `.lgx` per module.
+
+## License
+
+Dual-licensed under either **MIT** ([LICENSE-MIT](LICENSE-MIT)) or **Apache-2.0**
+([LICENSE-APACHE](LICENSE-APACHE)) at your option, matching the Logos / Basecamp ecosystem.
