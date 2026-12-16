@@ -70,6 +70,6 @@ build time. Basecamp 0.4.2 already has most of the parts:
 
 Still missing: a lasting, revocable grant created by the choice (#598), starting the provider
 whenever the requester loads, a way to see and revoke it (#612), resuming the request after an
-install, and catalog `provides` for core-module providers. Proposed upstream in
-~/drafts/basecamp-extensions-proposal.md. Until that lands, connectors stay optional dependencies
+install, and catalog `provides` for core-module providers. To be proposed in
+logos-basecamp. Until that lands, connectors stay optional dependencies
 as decided above.
