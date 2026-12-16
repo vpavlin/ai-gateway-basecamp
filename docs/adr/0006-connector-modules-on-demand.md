@@ -58,3 +58,18 @@ Keep connectors as **optional dependencies of ai_gateway_core**. Don't reverse t
     builder wants a contract for it. All connectors speak ai-connector/1, so one shared contract
     file (`dependency_overrides`) would let us declare connector names ahead of time at little
     cost.
+
+## Later: connectors picked through intents
+
+Václav's direction (2026-12-16): connectors will do more than set a URL (privacy protocols,
+payments, their own setup), so in the end they should be picked by the person, not wired at
+build time. Basecamp 0.4.2 already has most of the parts:
+- `intents_module` lets backends and core modules ask and provide;
+- the chooser lists catalog providers that aren't installed, with an Install affordance;
+- Basecamp starts the provider the person picks.
+
+Still missing: a lasting, revocable grant created by the choice (#598), starting the provider
+whenever the requester loads, a way to see and revoke it (#612), resuming the request after an
+install, and catalog `provides` for core-module providers. Proposed upstream in
+~/drafts/basecamp-extensions-proposal.md. Until that lands, connectors stay optional dependencies
+as decided above.
