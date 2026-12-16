@@ -27,6 +27,11 @@ research: `docs/research-providers.md`, `docs/research-private-relay.md`; open q
 | Routstr | the Routstr node market, over Tor, paid with Cashu e-cash ([routstr-basecamp](https://github.com/vpavlin/routstr-basecamp), an optional connector module) | Standard |
 | Custom | any OpenAI-compatible URL | the user declares it |
 
+**Answers at once.** Each connector can be limited to a number of answers running at the same time
+(`slots`, 1-64; set it in the connector's editor). Requests beyond it get `busy` at once (HTTP 429 on the
+local endpoint) instead of waiting in the model's queue. That matters when a machine that serves one model
+also serves other people, e.g. as a Routstr node.
+
 **Local first.** "Add a connector" shows the runtimes on this computer. The remote providers (Venice, NEAR
 AI, Nillion, Morpheus, AkashML, or a custom URL elsewhere) appear only after the user reads and accepts this,
 once: *These run the model on someone else's computer. Each provider makes privacy promises, but none can

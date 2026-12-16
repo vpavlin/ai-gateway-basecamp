@@ -114,6 +114,32 @@ int main(int argc, char** argv) {
     json t = J(core.testConnector("venice"));
     CHECK(waitUntil([&] { return J(core.job(t.value("jobId", ""))).value("state", "") == "done"; }, 5000), "testConnector answers through a job");
 
+    std::printf("connector slots:\n");
+    {   // a connector may run at most `slots` answers at once; more are busy at once, other connectors aren't affected
+        CHECK(!J(core.saveConnector(R"({"id":"custom","preset":"custom","slots":-1})")).value("ok", true)
+              && !J(core.saveConnector(R"({"id":"custom","preset":"custom","slots":65})")).value("ok", true)
+              && !J(core.saveConnector(R"({"id":"custom","preset":"custom","slots":"2"})")).value("ok", true), "slots outside 0..64 are refused");
+        CHECK(J(core.saveConnector(R"({"id":"custom","preset":"custom","slots":2})")).value("ok", false), "slots saved");
+        json cs = J(core.connectors()); long long saved = 0; for (auto& x : cs) if (x.value("id", "") == "custom") saved = x.value("slots", 0LL);
+        CHECK(saved == 2, "connectors() shows the slots");
+        CHECK(waitUntil([&] { for (auto& m : J(core.models())) if (m.value("id", "") == "custom/echo") return true; return false; }, 5000), "the custom connector's models are back");
+        const char* slowReq = R"({"model":"custom/echo","messages":[{"role":"user","content":"slow answer that takes a few seconds to stream back"}]})";
+        json a = J(core.chat("slots_a", slowReq)), b = J(core.chat("slots_b", slowReq)), c3 = J(core.chat("slots_c", slowReq));
+        CHECK(a.value("ok", false) && b.value("ok", false), "two answers run on a 2-slot connector");
+        CHECK(!c3.value("ok", true) && c3.value("code", "") == "busy", "the third is busy at once: " + c3.dump());
+        json other = J(core.chat("slots_c", R"({"model":"venice/echo","messages":[{"role":"user","content":"hi"}]})"));
+        CHECK(other.value("ok", false), "another connector still answers");
+        core.cancel(a.value("jobId", ""));
+        CHECK(waitUntil([&] { return J(core.job(a.value("jobId", ""))).value("state", "") != "running"; }, 3000), "a cancelled answer stops");
+        json d = J(core.chat("slots_c", slowReq));
+        CHECK(d.value("ok", false), "a freed slot takes the next answer");
+        core.cancel(b.value("jobId", "")); core.cancel(d.value("jobId", "")); core.cancel(other.value("jobId", ""));
+        CHECK(J(core.saveConnector(R"({"id":"custom","preset":"custom","slots":0})")).value("ok", false), "slots 0 = no limit");
+        cs = J(core.connectors()); bool gone = true; for (auto& x : cs) if (x.value("id", "") == "custom" && x.contains("slots")) gone = false;
+        CHECK(gone, "no limit leaves no slots field");
+        CHECK(waitUntil([&] { for (auto& m : J(core.models())) if (m.value("id", "") == "custom/echo") return true; return false; }, 5000), "the custom connector's models are back again");
+    }
+
     std::printf("chat:\n");
     g_updates.clear();
     json c = J(core.chat("tester", R"({"model":"venice/echo","messages":[{"role":"user","content":"hello world, stream me"}]})"));
