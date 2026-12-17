@@ -40,6 +40,8 @@ public:
     std::string removeConnector(std::string id);
     // Check a connector (lists its models): {ok, jobId, watchId}; read the result with job(jobId)
     std::string testConnector(std::string id);
+    // Change a connector module's settings (the `settings` its entry in connectors() lists: [{key, label, type: text|lines|number|bool, value, help?, placeholder?, min?, max?}]): settingsJson is {key: value}. Returns {ok, jobId, watchId}; job(jobId) then has the module's answer: done with result {settings}, or error. Only for a module connector the user added
+    std::string configureConnector(std::string id, std::string settingsJson);
     // Every usable model: [{id: "connector/model", connector, model, name, privacy, privacyRank, verified, jsonSchema, tools, contextTokens}]; the last three are null when unknown
     std::string models();
     // Re-read every enabled connector's model list (async): {ok}
@@ -138,6 +140,7 @@ private:
     void runChat(std::shared_ptr<Job> j, json body);
     void onChunk(std::shared_ptr<Job> j, const std::string& data);
     void finishJob(std::shared_ptr<Job> j, const std::string& state, const std::string& error);
+    static json cleanSettings(const json& in);
     void notify(std::shared_ptr<Job> j, json update);
     void applyServer();
     std::string newId(const char* prefix);

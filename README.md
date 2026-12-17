@@ -70,6 +70,12 @@ model `/api/tags` lists with a `remote_host`) are standard, not local.
 **Connector modules found installed** (e.g. `private_ai_core`) are listed but get no prompt until you press
 "Use it" on their card once.
 
+**Connector settings.** A connector module may declare settings in its `describe()` answer
+(`settings: [{key, label, type: text|lines|number|bool, value, help?, placeholder?, min?, max?}]`).
+Its card then has a **Settings** button; Save sends `{key: value}` to the module's `configure(json)`,
+which checks and keeps them and answers `{ok, settings}` or `{ok: false, error}`. AI Gateway only shows
+and passes them on (Routstr: your own nodes, whether to use the public ones, the most per answer).
+
 ## Using it from your app
 
 **From a view (QML): intents.** Declare the intent in your `metadata.json`:

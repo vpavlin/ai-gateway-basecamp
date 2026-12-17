@@ -28,6 +28,7 @@ public:
         else if (method == "chat") t->chatAsync(a, back);
         else if (method == "job") t->jobAsync(a, back);
         else if (method == "cancel") t->cancelAsync(a, back);
+        else if (method == "configure") t->configureAsync(a, back);
         else QTimer::singleShot(5, [back] { back(""); });
     }
 private:

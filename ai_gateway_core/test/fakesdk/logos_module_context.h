@@ -22,6 +22,9 @@ struct FakePrivateAi {
     std::string lastRequest, cancelled;
     std::map<std::string, int> polls;
     std::string describeRaw, modelsRaw;   // when set: answered as is (oversized / hostile answers)
+    nlohmann::json settings;              // describe()'s settings, when set; configure() changes the values
+    std::string lastConfigure;
+    bool refuseConfigure = false;
     void later(StrCb cb, std::string v) { QTimer::singleShot(5, [cb, v] { cb(v); }); }
     std::string off() const { return ""; }
     void describeAsync(StrCb cb) {
@@ -31,6 +34,7 @@ struct FakePrivateAi {
         nlohmann::json d = {{"ok", true}, {"protocol", "ai-connector/1"}, {"name", name}, {"privacy", privacy}, {"ready", ready},
                             {"setup", ready ? nlohmann::json::array() : nlohmann::json::array({{{"label", "Allow it to pay"}, {"help", "Open the wallet"}}})},
                             {"stats", {{"spent", 3}}}};
+        if (!settings.is_null()) d["settings"] = settings;
         later(cb, d.dump());
     }
     void modelsAsync(StrCb cb) {
@@ -52,6 +56,14 @@ struct FakePrivateAi {
         later(cb, nlohmann::json({{"ok", true}, {"state", "done"}, {"result", {{"response", resp}, {"cost", 2}, {"fair", 2}, {"overcharged", 0}, {"node", "Node A"}}}}).dump());
     }
     void cancelAsync(const std::string& id, StrCb cb) { cancelled = id; later(cb, R"({"ok":true})"); }
+    void configureAsync(const std::string& a, StrCb cb) {
+        if (!installed) return later(cb, off());
+        lastConfigure = a;
+        if (refuseConfigure) return later(cb, R"({"ok":false,"error":"My nodes, line 1: the node must be a public host"})");
+        const auto in = nlohmann::json::parse(a);
+        for (auto& st : settings) if (in.contains(st.value("key", ""))) st["value"] = in[st.value("key", "")];
+        later(cb, nlohmann::json({{"ok", true}, {"settings", settings}}).dump());
+    }
 };
 // The connector modules the fake by-name client (logos_lp_client.h) reaches, and every name it was asked for.
 struct FakeModules {

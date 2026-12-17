@@ -120,6 +120,24 @@ int main(int argc, char** argv) {
         if (!hidden || !warned || !shown) g_errors++;
         root->setProperty("showRemote", false);
     }
+    {   // a connector module's settings: the card opens a form from what the module declares, and Save sends them
+        root->setProperty("page", "connectors"); root->setProperty("editPreset", QVariant()); settle(200);
+        QVariant conn;
+        for (const auto& c : root->property("connectorList").toList()) if (c.toMap().value("id").toString() == "routstr_core") conn = c;
+        QMetaObject::invokeMethod(root, "openConnectorSettings", Q_ARG(QVariant, conn)); settle(250);
+        view.grabWindow().save(out + "/connector-settings.png");
+        QMetaObject::invokeMethod(root, "setCfg", Q_ARG(QVariant, QVariant("publicNodes")), Q_ARG(QVariant, QVariant(false)));
+        QMetaObject::invokeMethod(root, "setCfg", Q_ARG(QVariant, QVariant("maxPerRequest")), Q_ARG(QVariant, QVariant("abc")));
+        QMetaObject::invokeMethod(root, "saveConnectorSettings", Q_ARG(QVariant, conn)); settle(100);
+        const bool refusedBad = !root->property("cfgError").toString().isEmpty() && !logos.lastArgs.contains("configureConnector");
+        QMetaObject::invokeMethod(root, "setCfg", Q_ARG(QVariant, QVariant("maxPerRequest")), Q_ARG(QVariant, QVariant("300")));
+        QMetaObject::invokeMethod(root, "saveConnectorSettings", Q_ARG(QVariant, conn)); settle(1200);
+        const QJsonObject sent = QJsonDocument::fromJson(logos.allArgs.value("configureConnector").value(1).toUtf8()).object();
+        const bool saved = logos.allArgs.value("configureConnector").value(0) == "routstr_core" && sent.value("publicNodes") == QJsonValue(false)
+            && sent.value("maxPerRequest").toInt() == 300 && sent.value("nodes").toString().endsWith(".onion") && root->property("cfgFor").toString().isEmpty();
+        fprintf(stderr, "connector settings: bad number refused: %s, saved and closed: %s (%s)\n", refusedBad ? "yes" : "NO", saved ? "yes" : "NO", QJsonDocument(sent).toJson(QJsonDocument::Compact).constData());
+        if (!refusedBad || !saved) g_errors++;
+    }
     {   // typing into an instructions box survives the periodic settings refresh
         root->setProperty("page", "settings"); settle(150);
         QObject* box = root->findChild<QObject*>("insGlobal");

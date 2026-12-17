@@ -39,6 +39,56 @@
    "models": 0,
    "error": "the key was refused (HTTP 401)",
    "privacy": "standard"
+  },
+  {
+   "id": "routstr_core",
+   "preset": "module",
+   "fromPreset": "routstr",
+   "module": "routstr_core",
+   "name": "Routstr (My node)",
+   "privacy": "standard",
+   "ready": true,
+   "enabled": true,
+   "removable": true,
+   "baseUrl": "",
+   "hasKey": false,
+   "apiKey": "",
+   "remote": true,
+   "models": 9,
+   "error": "",
+   "note": "Paid per answer with Cashu e-cash, over Tor.",
+   "stats": {
+    "requests": 3,
+    "spent": 4,
+    "unit": "sat",
+    "left": 996
+   },
+   "settings": [
+    {
+     "key": "nodes",
+     "label": "My nodes",
+     "type": "lines",
+     "value": "http://examplenodexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.onion",
+     "placeholder": "http://….onion  or  https://node.example.org",
+     "help": "Routstr nodes to use first, one per line."
+    },
+    {
+     "key": "publicNodes",
+     "label": "Also use the public nodes",
+     "type": "bool",
+     "value": true,
+     "help": "8 public nodes that announced themselves on Nostr. Off: only your nodes answer."
+    },
+    {
+     "key": "maxPerRequest",
+     "label": "Most per answer (sats)",
+     "type": "number",
+     "value": 200,
+     "min": 1,
+     "max": 100000,
+     "help": "A model that could cost more than this per answer isn't used."
+    }
+   ]
   }
  ],
  "models": [
@@ -252,5 +302,10 @@
  "chatList": {
   "ok": true,
   "chats": []
+ },
+ "configureConnector": {
+  "ok": true,
+  "jobId": "cfg-1",
+  "watchId": "w-cfg"
  }
 }

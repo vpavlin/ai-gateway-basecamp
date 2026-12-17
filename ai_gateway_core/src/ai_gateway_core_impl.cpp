@@ -947,6 +947,62 @@ std::string AiGatewayCoreImpl::testConnector(std::string id) {
     post([this, id, jid] { fetchModels(id, jid); });
     return json({{"ok", true}, {"jobId", jid}, {"watchId", j->watch}}).dump();
 }
+// A connector module's own settings, set through its card. The module checks and keeps them; the
+// gateway only passes them on and shows what the module answers.
+std::string AiGatewayCoreImpl::configureConnector(std::string id, std::string settingsJson) {
+    if (!viewCaller()) return denied();
+    json in;
+    try { in = json::parse(settingsJson); } catch (...) { in = json(); }
+    if (settingsJson.size() > (32u << 10) || !in.is_object()) return json({{"ok", false}, {"error", "settings must be a small JSON object"}}).dump();
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    if (!isModuleConnector(id) || !userAddedModule(id)) return json({{"ok", false}, {"error", "only a connector module you added has settings here"}}).dump();
+    auto j = std::make_shared<Job>();
+    j->id = newId("cfg-"); j->watch = "w-" + randomHex(8); j->kind = "configure"; j->connector = id; j->caller = "ai_gateway"; j->startedMs = nowMs();
+    m_jobs[j->id] = j;
+    trimJobs();
+    const std::string jid = j->id, body = in.dump();
+    post([this, id, jid, body] {
+        moduleCall(id, "configure", body, [this, id, jid](const json& r) {
+            {
+                std::lock_guard<std::recursive_mutex> lk(m_mtx);
+                const bool ok = jtrue(r, "ok");
+                // what the module says it now uses shows on the card at once
+                if (ok && r.contains("settings") && m_moduleConnectors.contains(id)) m_moduleConnectors[id]["settings"] = cleanSettings(r["settings"]);
+                auto it = m_jobs.find(jid);
+                if (it != m_jobs.end()) {
+                    if (ok) it->second->result = json({{"settings", m_moduleConnectors.contains(id) && m_moduleConnectors[id].contains("settings") ? m_moduleConnectors[id]["settings"] : json::array()}});
+                    finishJob(it->second, ok ? "done" : "error", ok ? std::string() : capText(jstr(r, "error", "the module refused the settings"), 500));
+                }
+            }
+            modelsChanged(models());
+            probeModules(true);
+        });
+    });
+    return json({{"ok", true}, {"jobId", jid}, {"watchId", j->watch}}).dump();
+}
+// A module's settings list as the view may show it: known fields and types only, each bounded (S7).
+json AiGatewayCoreImpl::cleanSettings(const json& in) {
+    json out = json::array();
+    if (!in.is_array()) return out;
+    static const std::set<std::string> kTypes = {"text", "lines", "number", "bool"};
+    for (const auto& st : in) {
+        if (!st.is_object() || out.size() >= 12) continue;
+        const std::string key = jstr(st, "key"), type = jstr(st, "type");
+        if (key.empty() || key.size() > 64 || !kTypes.count(type)) continue;
+        if (!std::all_of(key.begin(), key.end(), [](char ch) { return std::isalnum((unsigned char)ch) || ch == '_'; })) continue;
+        json e = {{"key", key}, {"type", type}, {"label", capText(jstr(st, "label", key), 200)}};
+        for (const char* k : {"help", "placeholder"}) if (st.contains(k) && st[k].is_string()) e[k] = capText(st[k].get<std::string>(), 2000);
+        if (st.contains("value")) {
+            const json& v = st["value"];
+            if (type == "bool" && v.is_boolean()) e["value"] = v;
+            else if (type == "number" && v.is_number()) e["value"] = v;
+            else if ((type == "text" || type == "lines") && v.is_string()) e["value"] = capText(v.get<std::string>(), 16384);
+        }
+        if (type == "number") for (const char* k : {"min", "max"}) if (st.contains(k) && st[k].is_number()) e[k] = st[k];
+        out.push_back(e);
+    }
+    return out;
+}
 // GET {baseUrl}/models; runs on the module thread
 void AiGatewayCoreImpl::fetchModels(const std::string& connectorId, const std::string& jobId) {
     json c;
@@ -2001,7 +2057,7 @@ void AiGatewayCoreImpl::moduleCall(const std::string& name, const std::string& m
             try { cb(json({{"ok", false}, {"error", "the module's answer was malformed"}})); } catch (...) {}
         }
     };
-    static const std::set<std::string> kMethods = {"describe", "models", "chat", "job", "cancel"};
+    static const std::set<std::string> kMethods = {"describe", "models", "chat", "job", "cancel", "configure"};
     if (!knownModule(name)) { cb(json({{"ok", false}, {"error", "unknown connector module"}})); return; }
     if (!kMethods.count(method)) { cb(json({{"ok", false}, {"error", "unknown method"}})); return; }
     try {
@@ -2015,7 +2071,7 @@ void AiGatewayCoreImpl::moduleCall(const std::string& name, const std::string& m
             c = slot.get();
         }
         json args = json::array();
-        if (method == "chat" || method == "job" || method == "cancel") args.push_back(arg);
+        if (method == "chat" || method == "job" || method == "cancel" || method == "configure") args.push_back(arg);
         if (!m_anchor) ensureNet();
         QPointer<QObject> alive(m_anchor);
         c->invokeAsync(method, args, [done, alive](json v) {
@@ -2128,6 +2184,7 @@ void AiGatewayCoreImpl::probeModule(const std::string& name, const std::string& 
             entry["setup"] = su;
         }
         for (const char* k : {"stats", "enclave"}) if (d.contains(k) && d[k].is_object() && d[k].dump().size() <= 4096) entry[k] = d[k];
+        if (d.contains("settings")) entry["settings"] = cleanSettings(d["settings"]);
         {
             std::lock_guard<std::recursive_mutex> lk(m_mtx);
             m_moduleConnectors[name] = entry;

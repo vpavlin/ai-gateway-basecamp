@@ -1050,6 +1050,38 @@ int main(int argc, char** argv) {
         waitUntil([&] { for (auto& m : J(core.models())) if (m.value("id", "") == "private_ai_core/big") { bm = m; return true; } return false; }, 3000);
         CHECK(!bm.is_null() && bm.value("name", "").size() == 200 && !bm.contains("price") && bm.value("unit", "").size() == 32 && bm["tools"].is_null() && !bm.contains("extra"),
               "S7: a model's name/unit are bounded, a non-number/long price and unknown fields are dropped, tools must be a boolean " + bm.dump().substr(0, 200));
+        // 0.2.15: a connector module's own settings show on its card (known keys and types only, bounded),
+        // and configureConnector passes a change to the module and shows what it answers
+        pa.describeRaw.clear(); pa.modelsRaw.clear();
+        pa.settings = json::array({
+            json({{"key", "nodes"}, {"label", "My nodes"}, {"type", "lines"}, {"value", "http://a.onion"}}),
+            json({{"key", "publicNodes"}, {"label", "Public"}, {"type", "bool"}, {"value", true}}),
+            json({{"key", "bad key!"}, {"type", "text"}}), json({{"key", "x"}, {"type", "script"}}),
+            json({{"key", "maxPerRequest"}, {"type", "number"}, {"value", 200}, {"min", 1}, {"max", 100000}, {"help", std::string(3000, 'h')}, {"value2", 1}})});
+        core.refreshModels();
+        CHECK(waitUntil([&] { auto c = modConn(); return c.contains("settings") && c["settings"].size() == 3; }, 3000),
+              "settings: only known keys and types reach the view " + modConn().dump().substr(0, 300));
+        {
+            json st = modConn()["settings"];
+            CHECK(st[2].value("help", "").size() == 2000 && !st[2].contains("value2") && st[2].value("max", 0) == 100000 && st[1]["value"] == true,
+                  "settings: each field bounded, unknown fields dropped " + st.dump().substr(0, 300));
+        }
+        auto jobState = [&](const std::string& id) { return J(core.job(id)); };
+        json cj = J(core.configureConnector("private_ai_core", R"({"publicNodes":false})"));
+        CHECK(cj.value("ok", false) && !cj.value("jobId", "").empty(), "configureConnector starts a job " + cj.dump());
+        CHECK(waitUntil([&] { return jobState(cj.value("jobId", "")).value("state", "") == "done"; }, 3000), "configureConnector: the module's answer finishes the job " + jobState(cj.value("jobId", "")).dump().substr(0, 300));
+        CHECK(json::parse(pa.lastConfigure) == json({{"publicNodes", false}}), "configureConnector passes the settings on as given: " + pa.lastConfigure);
+        CHECK(waitUntil([&] { return modConn()["settings"][1]["value"] == false; }, 3000), "the card shows what the module now uses");
+        pa.refuseConfigure = true;
+        json cr = J(core.configureConnector("private_ai_core", R"({"nodes":"http://127.0.0.1"})"));
+        CHECK(waitUntil([&] { return jobState(cr.value("jobId", "")).value("state", "") == "error"; }, 3000) && jobState(cr.value("jobId", "")).value("error", "").find("line 1") != std::string::npos,
+              "a refused change ends the job with the module's reason " + jobState(cr.value("jobId", "")).dump().substr(0, 300));
+        CHECK(!J(core.configureConnector("private_ai_core", "[1]")).value("ok", true) && !J(core.configureConnector("private_ai_core", "{")).value("ok", true),
+              "configureConnector needs a JSON object");
+        CHECK(!J(core.configureConnector("routstr_core", "{}")).value("ok", true) && !J(core.configureConnector("nope", "{}")).value("ok", true),
+              "configureConnector only for a module connector the user added");
+        pa.refuseConfigure = false; pa.settings = json();
+
         // 0.2.9 review #2: routstr_core's real price object (and private_ai_core's {in,out}) is kept; an object
         // with unknown keys or non-number values is dropped
         pa.describeRaw.clear();

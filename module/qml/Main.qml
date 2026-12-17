@@ -66,6 +66,12 @@ Item {
     property string chatPartial: ""
     // connector editor
     property var editPreset: null
+    // A connector module's own settings (the list its card shows), edited in place: which card is open, what
+    // the user typed (kept here, not in the fields: the card list refreshes every few seconds), and the save.
+    property string cfgFor: ""
+    property var cfgDraft: ({})
+    property string cfgError: ""
+    property string cfgJob: ""
     property string editId: ""
     // the saved connector being edited (from connectors()): the editor starts from ITS address and tier,
     // not the preset's, so saving after changing only the key moves nothing and lowers nothing (S5)
@@ -157,6 +163,52 @@ Item {
         } else if (event === "modelsChanged") root.refresh()
     }
     function toast(t) { toastMsg = t; toastTimer.restart() }
+    function openConnectorSettings(c) {
+        var d = {}
+        var list = c.settings || []
+        for (var i = 0; i < list.length; i++) d[list[i].key] = list[i].value === undefined ? (list[i].type === "bool" ? false : "") : list[i].value
+        cfgDraft = d; cfgError = ""; cfgJob = ""; cfgFor = c.id
+    }
+    function setCfg(key, v) { var d = cfgDraft; d[key] = v; cfgDraft = d }
+    function saveConnectorSettings(c) {
+        var out = {}
+        var list = c.settings || []
+        for (var i = 0; i < list.length; i++) {
+            var s = list[i], v = cfgDraft[s.key]
+            if (s.type === "number") {
+                var t = String(v).trim()
+                if (!/^[0-9]+$/.test(t)) { cfgError = s.label + ": a whole number, please"; return }
+                v = parseInt(t, 10)
+                if ((s.min !== undefined && v < s.min) || (s.max !== undefined && v > s.max)) { cfgError = s.label + ": from " + s.min + " to " + s.max; return }
+            } else if (s.type === "bool") v = !!v
+            else v = String(v === undefined || v === null ? "" : v)
+            out[s.key] = v
+        }
+        cfgError = ""; cfgJob = "saving"
+        call("configureConnector", [c.id, JSON.stringify(out)], function (r) {
+            var a = parse(r)
+            if (!a || !a.ok || !a.jobId) { cfgJob = ""; cfgError = (a && a.error) || "AI Gateway didn't answer; try again"; return }
+            cfgJob = a.jobId
+            cfgPoll.tries = 0; cfgPoll.restart()
+        })
+    }
+    // The module answers through a job (its settings are checked and saved there): poll it briefly.
+    Timer {
+        id: cfgPoll; interval: 400; repeat: true
+        property int tries: 0
+        onTriggered: {
+            if (!root.cfgJob || root.cfgJob === "saving") { stop(); return }
+            if (++tries > 60) { stop(); root.cfgJob = ""; root.cfgError = "The module didn't answer in time; check the card in a moment"; return }
+            var jid = root.cfgJob
+            root.call("job", [jid], function (r) {
+                var j = root.parse(r)
+                if (!j || jid !== root.cfgJob || j.state === "running") return
+                cfgPoll.stop(); root.cfgJob = ""
+                if (j.state === "done") { root.cfgFor = ""; root.toast("Settings saved"); root.refresh() }
+                else root.cfgError = j.error || "The module refused the settings"
+            })
+        }
+    }
     function refresh() {
         call("connectors", [], function (r) { var v = parse(r); if (v) connectorList = v })
         call("models", [], function (r) { var v = parse(r); if (v) { modelList = v; if (!chatModel && v.length) chatModel = bestModel("standard") } })
@@ -680,6 +732,7 @@ Item {
                                     Item { Layout.fillWidth: true }
                                     Btn { text: "Test"; onClicked: root.call("testConnector", [modelData.id], function () { root.toast("Testing " + modelData.name + "…") }) }
                                     Btn { visible: modelData.preset !== "module"; text: "Edit"; onClicked: root.openEditor(root.presetById(modelData.preset), modelData) }
+                                    Btn { visible: modelData.preset === "module" && !modelData.detected && (modelData.settings || []).length > 0 && root.cfgFor !== modelData.id; text: "Settings"; onClicked: root.openConnectorSettings(modelData) }
                                     Btn { visible: modelData.preset === "module" && !!modelData.detected; text: "Use it"; onClicked: root.call("saveConnector", [JSON.stringify({ id: modelData.id, enabled: true })], function () { root.refresh() }) }
                                     Btn { visible: modelData.preset !== "module" || !!modelData.removable; danger: true; text: modelData.preset === "module" && !modelData.fromPreset ? "Stop using" : "Remove"; onClicked: root.call("removeConnector", [modelData.id], function () { root.refresh() }) }
                                 }
@@ -705,6 +758,48 @@ Item {
                                 }
                                 Text { textFormat: Text.PlainText; visible: modelData.preset === "module" && !!modelData.stats && (modelData.stats.requests || 0) > 0; color: root.cSec; font.pixelSize: 12
                                        text: { var st = modelData.stats || {}; return (st.requests || 0) + " answers, " + (st.spent || 0) + " " + (st.unit || "") + " spent" + (st.left !== undefined && st.left !== null ? ", " + st.left + " left this week" : "") + ((st.overcharged || 0) > 0 ? ", OVERCHARGED " + st.overcharged : "") } }
+                                // a connector module's own settings (it declares them; AI Gateway only shows and passes them on)
+                                ColumnLayout {
+                                    id: cfgPanel
+                                    property var conn: modelData
+                                    visible: root.cfgFor === modelData.id
+                                    Layout.fillWidth: true; Layout.topMargin: 6; spacing: 6
+                                    Text { textFormat: Text.PlainText; text: "Settings"; color: root.cText; font.pixelSize: 13; font.bold: true }
+                                    Repeater {
+                                        model: cfgPanel.visible ? (cfgPanel.conn.settings || []) : []
+                                        delegate: ColumnLayout {
+                                            id: cfgRow
+                                            property var s: modelData
+                                            Layout.fillWidth: true; spacing: 2
+                                            Text { textFormat: Text.PlainText; visible: cfgRow.s.type !== "bool"; text: cfgRow.s.label || cfgRow.s.key; color: root.cText; font.pixelSize: 12; font.bold: true }
+                                            LogosTextArea {
+                                                visible: cfgRow.s.type === "lines"; Layout.fillWidth: true; Layout.preferredHeight: 90
+                                                wrapMode: TextArea.NoWrap; font.family: "monospace"; placeholderText: cfgRow.s.placeholder || ""
+                                                Component.onCompleted: text = String(root.cfgDraft[cfgRow.s.key] === undefined ? "" : root.cfgDraft[cfgRow.s.key])
+                                                onTextChanged: if (visible) root.setCfg(cfgRow.s.key, text)
+                                            }
+                                            Field {
+                                                visible: cfgRow.s.type === "text" || cfgRow.s.type === "number"; Layout.preferredWidth: cfgRow.s.type === "number" ? 160 : 420
+                                                placeholderText: cfgRow.s.placeholder || ""
+                                                Component.onCompleted: text = String(root.cfgDraft[cfgRow.s.key] === undefined ? "" : root.cfgDraft[cfgRow.s.key])
+                                                onTextChanged: if (visible) root.setCfg(cfgRow.s.key, text)
+                                            }
+                                            LogosSwitch {
+                                                visible: cfgRow.s.type === "bool"; text: cfgRow.s.label || cfgRow.s.key
+                                                Component.onCompleted: checked = !!root.cfgDraft[cfgRow.s.key]
+                                                onToggled: root.setCfg(cfgRow.s.key, checked)
+                                            }
+                                            Text { textFormat: Text.PlainText; visible: !!cfgRow.s.help; text: cfgRow.s.help || ""; color: root.cSec; font.pixelSize: 11; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                                        }
+                                    }
+                                    Text { textFormat: Text.PlainText; visible: !!root.cfgError; text: root.cfgError; color: root.cBad; font.pixelSize: 12; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                                    RowLayout {
+                                        spacing: 8
+                                        Btn { primary: true; enabled: !root.cfgJob; text: root.cfgJob ? "Saving…" : "Save"; onClicked: root.saveConnectorSettings(cfgPanel.conn) }
+                                        Btn { enabled: !root.cfgJob; text: "Cancel"; onClicked: { root.cfgFor = ""; root.cfgError = "" } }
+                                        LogosSpinner { visible: !!root.cfgJob; running: visible; Layout.preferredWidth: 14; Layout.preferredHeight: 14 }
+                                    }
+                                }
                                 // a connector module that waits (for the user in Cashu Wallet, or for the module to start):
                                 // say so, and that it is being rechecked, instead of an error
                                 RowLayout {
