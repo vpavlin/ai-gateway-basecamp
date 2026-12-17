@@ -454,7 +454,6 @@ constexpr size_t kMaxSessions = 50;          // open sessions, all apps together
 constexpr size_t kMaxSessionsPerApp = 5;     // one app's open sessions (the view is exempt)
 constexpr size_t kMaxRunningJobs = 16;       // answers being worked on, all apps together
 constexpr size_t kMaxRunningPerApp = 4;      // one app's (the view is exempt)
-constexpr long long kMaxSlots = 64;           // a connector's own limit on answers at once (settings: slots)
 constexpr size_t kMaxRunningAnonymous = 2;   // all apps the runtime can't name, together
 // finished jobs are kept so the caller can read the answer (job()/jobDelta()), for an hour at most,
 // and within these bounds, oldest first (S4): an app finishing chats one after another can't pile
@@ -519,8 +518,6 @@ void AiGatewayCoreImpl::load() {
         if (!startsWith(url, "http://") && !startsWith(url, "https://")) continue;
         json k = {{"id", id}, {"preset", preset}, {"name", jstr(c, "name", id).substr(0, 120)}, {"baseUrl", url}, {"apiKey", keyOk(trimKey(jstr(c, "apiKey"))) ? trimKey(jstr(c, "apiKey")) : std::string()},
                   {"enabled", c.contains("enabled") && c["enabled"].is_boolean() ? c["enabled"].get<bool>() : true}};
-        // answers this connector may run at once (a node selling a local model limits them); none = no limit
-        if (c.contains("slots") && c["slots"].is_number_integer() && c["slots"].get<long long>() >= 1 && c["slots"].get<long long>() <= kMaxSlots) k["slots"] = c["slots"].get<long long>();
         if (preset == "custom") {
             std::string t = jstr(c, "privacy", "standard");
             if (tierRank(t) < 0 || ((t == "local" || t == "tee" || t == "tee-e2ee") && !isLoopbackUrl(url))) t = "standard";
@@ -724,9 +721,6 @@ std::string AiGatewayCoreImpl::saveConnector(std::string connectorJson) {
         if (k.size() > 4096) return json({{"ok", false}, {"error", "the API key is too long"}}).dump();
         in["apiKey"] = k;
     }
-    // answers at once: 1..kMaxSlots, or 0 / null for no limit
-    if (in.contains("slots") && !in["slots"].is_null() && !(in["slots"].is_number_integer() && in["slots"].get<long long>() >= 0 && in["slots"].get<long long>() <= kMaxSlots))
-        return json({{"ok", false}, {"error", "slots must be a whole number from 0 (no limit) to " + std::to_string(kMaxSlots)}}).dump();
     std::string id = jstr(in, "id");
     {
         const json existing = id.empty() ? json() : connectorById(id);
@@ -753,10 +747,6 @@ std::string AiGatewayCoreImpl::saveConnector(std::string connectorJson) {
     if (!newUrl.empty()) (*cur)["baseUrl"] = newUrl;
     if (newKey) (*cur)["apiKey"] = in["apiKey"];
     if (in.contains("enabled") && in["enabled"].is_boolean()) (*cur)["enabled"] = in["enabled"];
-    if (in.contains("slots")) {
-        if (in["slots"].is_number_integer() && in["slots"].get<long long>() > 0) (*cur)["slots"] = in["slots"].get<long long>();
-        else cur->erase("slots");
-    }
     // a custom connector's privacy tier is the user's to declare; a preset's is the preset's
     // "local" (on this device) is only true for this computer's own address (AIGW-6)
     if (presetId == "custom" && in.contains("privacy") && in["privacy"].is_string() && tierRank(in["privacy"]) >= 0) (*cur)["privacy"] = in["privacy"];
@@ -1132,15 +1122,6 @@ json AiGatewayCoreImpl::startChat(const std::string& caller0, const json& req0, 
     if (req.contains("tools") && req["tools"].is_array() && !req["tools"].empty() && pick.value("tools", json()).is_boolean() && !pick["tools"].get<bool>())
         return json({{"ok", false}, {"error", "model " + jstr(pick, "id") + " doesn't support tool calls (models() lists tools per model)"}, {"code", "unsupported"}});
     const json c = connectorById(jstr(pick, "connector"));
-    // the connector's own limit: a machine serving one model can answer only so many at once, and
-    // waiting in its queue is worse for a caller than "busy" now (a Routstr node then sends it on)
-    if (c.contains("slots") && c["slots"].is_number_integer()) {
-        const long long limit = c["slots"].get<long long>();
-        long long running = 0;
-        for (const auto& kv : m_jobs) if (kv.second->kind == "chat" && kv.second->state == "running" && kv.second->connector == jstr(pick, "connector")) running++;
-        if (limit > 0 && running >= limit)
-            return json({{"ok", false}, {"error", jstr(c, "name", jstr(pick, "connector")) + " is answering " + std::to_string(running) + " request" + (running == 1 ? "" : "s") + " already, its limit - try again in a moment"}, {"code", "busy"}});
-    }
     auto j = std::make_shared<Job>();
     j->id = newId("job-"); j->watch = "w-" + randomHex(8); j->kind = "chat"; j->caller = caller; j->connector = jstr(pick, "connector"); j->model = jstr(pick, "id");
     j->upstreamModel = jstr(pick, "model"); j->privacy = jstr(pick, "privacy"); j->startedMs = nowMs(); j->sink = sink;

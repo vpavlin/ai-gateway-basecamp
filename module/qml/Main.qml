@@ -78,7 +78,6 @@ Item {
         // typing breaks a field's binding: set both outright each time the editor opens
         edUrl.text = saved ? (saved.baseUrl || "") : ((preset && preset.baseUrl) || "")
         edKey.text = ""
-        edSlots.text = (saved && saved.slots) ? String(saved.slots) : ""
     }
     // intent in progress
     property string intentId: ""
@@ -684,7 +683,7 @@ Item {
                                     Btn { visible: modelData.preset === "module" && !!modelData.detected; text: "Use it"; onClicked: root.call("saveConnector", [JSON.stringify({ id: modelData.id, enabled: true })], function () { root.refresh() }) }
                                     Btn { visible: modelData.preset !== "module" || !!modelData.removable; danger: true; text: modelData.preset === "module" && !modelData.fromPreset ? "Stop using" : "Remove"; onClicked: root.call("removeConnector", [modelData.id], function () { root.refresh() }) }
                                 }
-                                Text { textFormat: Text.PlainText; visible: modelData.preset !== "module"; color: root.cSec; font.pixelSize: 12; text: modelData.baseUrl + (modelData.hasKey ? "  ·  key " + modelData.apiKey : "") + (modelData.slots ? "  ·  " + modelData.slots + " at once" : "") }
+                                Text { textFormat: Text.PlainText; visible: modelData.preset !== "module"; color: root.cSec; font.pixelSize: 12; text: modelData.baseUrl + (modelData.hasKey ? "  ·  key " + modelData.apiKey : "") }
                                 // a connector module found installed: no app's prompt goes to it until the user says so
                                 Text { textFormat: Text.PlainText; visible: modelData.preset === "module" && !!modelData.detected; color: root.cWarn; font.pixelSize: 12; wrapMode: Text.Wrap; Layout.fillWidth: true
                                        text: "Found installed on this computer (module " + (modelData.module || modelData.id) + "). Not used until you press Use it: only use modules you installed yourself and trust." }
@@ -836,12 +835,6 @@ Item {
                     Field { id: edUrl; visible: !edCol.p.module; Layout.fillWidth: true; text: root.editSaved ? (root.editSaved.baseUrl || "") : (edCol.p.baseUrl || ""); placeholderText: "https://…/v1" }
                     Text { textFormat: Text.PlainText; visible: !edCol.p.module; text: edCol.p.needsKey ? "API key" : "API key (optional)"; color: root.cSec }
                     Field { id: edKey; visible: !edCol.p.module; Layout.fillWidth: true; echoMode: TextInput.Password; placeholderText: root.editId ? "leave empty to keep the stored key" : "paste the key" }
-                    Text { textFormat: Text.PlainText; visible: !edCol.p.module; text: "Answers at once (optional)"; color: root.cSec }
-                    Field { id: edSlots; visible: !edCol.p.module; Layout.fillWidth: true; placeholderText: "no limit - or e.g. 2 for a machine that serves one model" }
-                    Text {
-                        textFormat: Text.PlainText; visible: !edCol.p.module; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: 11
-                        text: "More requests than this get \"busy\" at once instead of waiting in the model's queue. Useful when this connector also serves other people, e.g. a Routstr node."
-                    }
                     RowLayout {
                         visible: edCol.p.id === "custom"
                         Text { textFormat: Text.PlainText; text: "Privacy tier"; color: root.cSec }
@@ -856,10 +849,6 @@ Item {
                                 var c = { preset: edCol.p.id, baseUrl: edUrl.text.trim(), apiKey: edKey.text.trim() }
                                 if (root.editId) c.id = root.editId
                                 if (edCol.p.id === "custom") c.privacy = edTier.value
-                                var st = edSlots.text.trim()
-                                if (st === "") c.slots = 0
-                                else if (/^[0-9]+$/.test(st) && parseInt(st, 10) <= 64) c.slots = parseInt(st, 10)
-                                else { root.toast("Answers at once: a whole number from 1 to 64, or empty for no limit"); return }
                                 root.call("saveConnector", [JSON.stringify(c)], function (r) {
                                     var v = root.parse(r)
                                     if (!v || !v.ok) { root.toast(v && v.error ? v.error : "couldn't save"); return }
